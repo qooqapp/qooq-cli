@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -117,7 +119,28 @@ func ingressPortBusy(c localConfig, port int) bool {
 		ln.Close()
 		return false
 	}
-	return errors.Is(err, syscall.EADDRINUSE)
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		return false
+	}
+	// `qooq down` stops the daemons, not the apps, and the ingress proxy is
+	// one of the apps: it keeps the port after down. That is not another
+	// program — qooqd replaces the proxy when it starts with -ingress — and
+	// counting it as one turned the ingress off on every up after a down.
+	return !ownProxyHolds(port)
+}
+
+// ingressProxyName is qooqd's proxy component (internal/ingress.ComponentName
+// in the qooq repository, which this module cannot import).
+const ingressProxyName = "qooq-ingress"
+
+// ownProxyHolds reports whether the container publishing port is qooq's own
+// ingress proxy. Without a docker CLI to ask it says no, which leaves the
+// port treated as taken, as before.
+var ownProxyHolds = func(port int) bool {
+	out, err := exec.Command("docker", "ps", "-q",
+		"--filter", "name=^/?"+ingressProxyName+"$",
+		"--filter", "publish="+strconv.Itoa(port)).Output()
+	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
 func describeAccess(c localConfig) string {

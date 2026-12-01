@@ -69,6 +69,7 @@ func TestQooqdArgsFromSettings(t *testing.T) {
 }
 
 func TestIngressPortBusy(t *testing.T) {
+	stubOwnProxy(t, false)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -81,5 +82,32 @@ func TestIngressPortBusy(t *testing.T) {
 	ln.Close()
 	if ingressPortBusy(localConfig{Access: "local"}, port) {
 		t.Fatalf("port %s is free but was reported busy", strconv.Itoa(port))
+	}
+}
+
+func stubOwnProxy(t *testing.T, holds bool) {
+	t.Helper()
+	orig := ownProxyHolds
+	ownProxyHolds = func(int) bool { return holds }
+	t.Cleanup(func() { ownProxyHolds = orig })
+}
+
+// The proxy outlives `qooq down` and keeps its port. The next up must still
+// turn the ingress on: qooqd replaces its own proxy, it is not another program.
+func TestIngressPortHeldByOurOwnProxyIsNotBusy(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	stubOwnProxy(t, true)
+	if ingressPortBusy(localConfig{Access: "local"}, port) {
+		t.Fatalf("port %d is held by qooq's own proxy but was reported busy", port)
+	}
+	stubOwnProxy(t, false)
+	if !ingressPortBusy(localConfig{Access: "local"}, port) {
+		t.Fatalf("port %d is held by another program but was reported free", port)
 	}
 }
