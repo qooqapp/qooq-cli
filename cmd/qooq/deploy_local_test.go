@@ -27,6 +27,9 @@ type fakeUploadWatcher struct {
 	uploaded  []string // file names in the last archive
 	uploads   int
 	buildDone bool
+	// unchanged makes the next upload answer "nothing to build", the way
+	// the watcher does for content it has already seen.
+	unchanged bool
 }
 
 func (f *fakeUploadWatcher) handler(t *testing.T) http.Handler {
@@ -65,6 +68,11 @@ func (f *fakeUploadWatcher) handler(t *testing.T) http.Handler {
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/source"):
 			f.uploads++
 			f.uploaded = tarNames(t, r.Body)
+			if f.unchanged {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(watcherclient.UploadSourceResponse{Revision: "abc1234def", BuildGeneration: 1})
+				return
+			}
 			f.buildDone = true
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(watcherclient.UploadSourceResponse{Revision: "abc1234def", BuildGeneration: 0, BuildQueued: true})
@@ -187,5 +195,51 @@ func TestLocalDeployInANamespace(t *testing.T) {
 	}
 	if !strings.Contains(string(f.created.DeploySpec), `"namespace":"shop"`) {
 		t.Fatalf("deploy_spec %s does not carry the namespace", f.created.DeploySpec)
+	}
+}
+
+// The output names where the upload went, and when nothing was built, which
+// revision is online and whether it is this content.
+func TestLocalDeployUnchangedNamesTheRevision(t *testing.T) {
+	cases := []struct {
+		name, deployed, lastErr string
+		want, notWant           []string
+	}{
+		{"same as deployed", "abc1234def", "",
+			[]string{"revision abc1234, the one already deployed", "--force"}, []string{"failed"}},
+		{"failed before", "0ld0000aaa", "container exited with code 1\nmore",
+			[]string{"revision abc1234, which failed to deploy before", "revision 0ld0000 is still the one serving", "(container exited with code 1)"},
+			[]string{"already deployed", "more"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeUploadWatcher{unchanged: true, target: &watcherclient.TargetResponse{
+				Name: "site", DeployMode: "upload", ComponentName: "site", Namespace: "default",
+				LastBuildStatus: "success", LastCommit: c.deployed, LastBuildError: c.lastErr,
+				Endpoints: []string{"http://192.168.0.5:19001"},
+			}}
+			srv := httptest.NewServer(f.handler(t))
+			defer srv.Close()
+			dir := t.TempDir()
+			writeFiles(t, dir, map[string]string{"index.html": "<h1>hi</h1>"})
+
+			_, errs, err := runLocalDeployCmd(t, srv.URL, dir, "--name", "site", "--timeout", "2s")
+			if err != nil {
+				t.Fatalf("deploy: %v\n%s", err, errs)
+			}
+			if !strings.Contains(errs, "uploading to site on this machine (qooq-watcher at "+srv.URL+")") {
+				t.Errorf("the destination is not named:\n%s", errs)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(errs, w) {
+					t.Errorf("missing %q:\n%s", w, errs)
+				}
+			}
+			for _, w := range c.notWant {
+				if strings.Contains(errs, w) {
+					t.Errorf("unexpected %q:\n%s", w, errs)
+				}
+			}
+		})
 	}
 }

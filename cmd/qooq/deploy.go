@@ -173,7 +173,7 @@ func runDeploy(cmd *cobra.Command, o *projectOpts, dir, flagName, ns string, for
 		return err
 	}
 	defer f.Close()
-	fmt.Fprintf(errw, "uploading to %s/%s ...\n", ns, name)
+	fmt.Fprintf(errw, "uploading to %s/%s on qooq Cloud at %s (account %s) ...\n", ns, name, controlAddr(o.addr), acct)
 	res, err := c.UploadProjectSource(cmd.Context(), acct, ns, name, f, pk.Compressed, force)
 	if err != nil {
 		return o.explain(err)
@@ -193,7 +193,7 @@ func runDeploy(cmd *cobra.Command, o *projectOpts, dir, flagName, ns string, for
 				}
 			}
 		}
-		fmt.Fprintln(errw, "the content has not changed, so nothing was redeployed (use --force to rebuild anyway)")
+		fmt.Fprintln(errw, unchangedNote(res.Revision, cur.DeployedRevision, cur.LastBuildError, cur.LastBuildAt))
 		if len(cur.Endpoints) > 0 {
 			fmt.Fprintln(errw, "running at: "+strings.Join(cur.Endpoints, ", "))
 		}
@@ -208,4 +208,31 @@ func runDeploy(cmd *cobra.Command, o *projectOpts, dir, flagName, ns string, for
 	}
 	base.BuildGeneration = res.BuildGeneration
 	return o.waitAndReport(cmd, c, acct, base, timeout)
+}
+
+// unchangedNote says why an upload built nothing, naming the revisions.
+//
+// "Nothing changed" alone left the reader unable to tell which version is
+// online, so they diffed the live page against their files to find out. And
+// it was not always true: content that failed to deploy before is not built
+// again either, while the last good revision keeps serving — the opposite of
+// "your files are what is running".
+func unchangedNote(rev, deployed, lastErr string, builtAt *time.Time) string {
+	if deployed == "" || rev == deployed {
+		built := ""
+		if builtAt != nil && !builtAt.IsZero() {
+			built = ", built " + formatAge(builtAt)
+		}
+		return fmt.Sprintf("nothing was redeployed: this content is revision %s, the one already deployed%s (use --force to rebuild anyway)",
+			shortCommit(rev), built)
+	}
+	msg := fmt.Sprintf("nothing was redeployed: this content is revision %s, which failed to deploy before; revision %s is still the one serving",
+		shortCommit(rev), shortCommit(deployed))
+	if first, _, _ := strings.Cut(strings.TrimSpace(lastErr), "\n"); first != "" {
+		if len(first) > 200 {
+			first = first[:200] + "..."
+		}
+		msg += " (" + first + ")"
+	}
+	return msg + ". Fix it and deploy again, or use --force to retry this content"
 }

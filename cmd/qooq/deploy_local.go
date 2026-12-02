@@ -121,7 +121,10 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		return err
 	}
 	defer f.Close()
-	fmt.Fprintf(errw, "uploading to %s ...\n", tn)
+	// Named in full because "uploading" alone does not say where: the same
+	// command also deploys to qooq Cloud, and a reader who expected one of
+	// the two has no other way to see which it reached.
+	fmt.Fprintf(errw, "uploading to %s on this machine (qooq-watcher at %s) ...\n", tn, watcherAddr)
 	res, err := wc.UploadSource(cmd.Context(), tn, f, force)
 	if err != nil {
 		return explainLocal(err)
@@ -132,7 +135,7 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		if err != nil {
 			return explainLocal(err)
 		}
-		fmt.Fprintln(errw, "the content has not changed, so nothing was redeployed (use --force to rebuild anyway)")
+		fmt.Fprintln(errw, unchangedNote(res.Revision, cur.LastCommit, cur.LastBuildError, cur.LastBuildAt))
 		if len(cur.Endpoints) > 0 {
 			fmt.Fprintln(errw, "running at: "+strings.Join(cur.Endpoints, ", "))
 		}

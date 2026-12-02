@@ -350,7 +350,7 @@ func TestDeploySameContentDoesNotWait(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("deploy of unchanged content waited for a build")
 	}
-	if !strings.Contains(errs, "has not changed") || !strings.Contains(errs, "http://1.2.3.4:19000") {
+	if !strings.Contains(errs, "the one already deployed") || !strings.Contains(errs, "on qooq Cloud at "+srv.URL) || !strings.Contains(errs, "http://1.2.3.4:19000") {
 		t.Errorf("stderr = %s", errs)
 	}
 }
