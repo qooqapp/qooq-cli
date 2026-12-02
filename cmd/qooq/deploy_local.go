@@ -168,11 +168,12 @@ func waitLocal(cmd *cobra.Command, wc *watcherclient.Client, tn string, baseGen 
 			}
 			return explainLocal(err)
 		}
-		if cur.LastBuildStatus != last {
-			last = cur.LastBuildStatus
+		done := localBuildDone(baseGen, baseAt, cur)
+		if s := shownStatus(cur.LastBuildStatus, cur.BuildGeneration, baseGen, done); s != last {
+			last = s
 			fmt.Fprintf(errw, "status: %s\n", last)
 		}
-		if localBuildDone(baseGen, baseAt, cur) {
+		if done {
 			return finishLocal(cmd, wc, cur, output)
 		}
 		select {

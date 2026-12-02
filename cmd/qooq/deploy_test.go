@@ -449,3 +449,33 @@ func TestDeployRefusesTooManyFilesAndSaysWhere(t *testing.T) {
 		t.Error("an over-limit directory was uploaded")
 	}
 }
+
+// Redeploying over a successful build: the reads before the new build starts
+// still say "success" (generation 5, the upload's baseline). They are shown as
+// queued, not as this upload's status.
+func TestDeployDoesNotShowThePreviousBuildsStatus(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"index.html": "hi", "qooq.yaml": "version: 1\napp: site\n"})
+	f := &fakeUploadControl{queued: true, existing: uploadProj("success", 5, "2026-11-01T10:00:00Z", ""), gens: []string{
+		uploadProj("success", 5, "2026-11-01T10:00:00Z", ""),
+		uploadProj("building", 6, "2026-11-01T10:00:00Z", ""),
+		uploadProj("success", 6, "2026-11-03T10:00:00Z", `,"endpoints":["http://1.2.3.4:19000"],"phase":"Running"`),
+	}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	signIn(t, srv)
+
+	_, errs, err := runDeployCmd(t, srv, dir)
+	if err != nil {
+		t.Fatalf("deploy: %v\n%s", err, errs)
+	}
+	var statuses []string
+	for _, l := range strings.Split(errs, "\n") {
+		if strings.HasPrefix(l, "status: ") {
+			statuses = append(statuses, strings.TrimPrefix(l, "status: "))
+		}
+	}
+	if strings.Join(statuses, ",") != "queued,building,success" {
+		t.Fatalf("statuses %v, want [queued building success]\n%s", statuses, errs)
+	}
+}

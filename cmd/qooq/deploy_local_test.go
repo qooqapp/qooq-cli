@@ -30,6 +30,9 @@ type fakeUploadWatcher struct {
 	// unchanged makes the next upload answer "nothing to build", the way
 	// the watcher does for content it has already seen.
 	unchanged bool
+	// staleReads is how many reads after an upload still describe the
+	// previous build, the way the target does until the sweep picks it up.
+	staleReads int
 }
 
 func (f *fakeUploadWatcher) handler(t *testing.T) http.Handler {
@@ -56,6 +59,11 @@ func (f *fakeUploadWatcher) handler(t *testing.T) http.Handler {
 			if f.target == nil || r.URL.Path != "/v1/targets/"+f.target.Name {
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte(`{"error":"target not found"}`))
+				return
+			}
+			if f.buildDone && f.staleReads > 0 {
+				f.staleReads--
+				_ = json.NewEncoder(w).Encode(f.target)
 				return
 			}
 			if f.buildDone {
@@ -241,5 +249,33 @@ func TestLocalDeployUnchangedNamesTheRevision(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Redeploying a target whose last build succeeded: until the new build
+// starts, the target still reads "success". That is not printed as this
+// upload's status.
+func TestLocalDeployDoesNotShowThePreviousBuildsStatus(t *testing.T) {
+	f := &fakeUploadWatcher{staleReads: 3, target: &watcherclient.TargetResponse{
+		Name: "site", DeployMode: "upload", ComponentName: "site", Namespace: "default",
+		LastBuildStatus: "success", LastCommit: "0ld0000aaa",
+	}}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"index.html": "<h1>hi</h1>"})
+
+	_, errs, err := runLocalDeployCmd(t, srv.URL, dir, "--name", "site", "--timeout", "2s")
+	if err != nil {
+		t.Fatalf("deploy: %v\n%s", err, errs)
+	}
+	var statuses []string
+	for _, l := range strings.Split(errs, "\n") {
+		if strings.HasPrefix(l, "status: ") {
+			statuses = append(statuses, strings.TrimPrefix(l, "status: "))
+		}
+	}
+	if len(statuses) != 2 || statuses[0] != "queued" || statuses[1] != "success" {
+		t.Fatalf("statuses %v, want [queued success]\n%s", statuses, errs)
 	}
 }

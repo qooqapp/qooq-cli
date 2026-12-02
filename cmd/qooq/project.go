@@ -502,6 +502,18 @@ func newBuildDone(base, cur controlclient.Project) bool {
 	return false
 }
 
+// shownStatus is the status to print while waiting for the build an upload
+// or trigger caused. Until that build has started (its generation is above
+// the baseline) the status is still the previous build's — a "success" that
+// says nothing about this content, and reads as "deployed" if the new build
+// then fails or sits in the queue — so it is shown as queued.
+func shownStatus(status string, gen, baseGen uint64, done bool) string {
+	if done || gen > baseGen {
+		return status
+	}
+	return "queued"
+}
+
 // waitAndReport polls until the deploy that follows base finishes, then
 // reports. The returned error carries a non-zero exit for failure outcomes.
 func (o *projectOpts) waitAndReport(cmd *cobra.Command, c *controlclient.Client, acct string, base controlclient.Project, timeout time.Duration) error {
@@ -526,11 +538,12 @@ func (o *projectOpts) waitAndReport(cmd *cobra.Command, c *controlclient.Client,
 		if cur == nil {
 			return fmt.Errorf("%s/%s disappeared while waiting", base.Namespace, base.Name)
 		}
-		if cur.LastBuildStatus != last {
-			last = cur.LastBuildStatus
+		done := newBuildDone(base, *cur)
+		if s := shownStatus(cur.LastBuildStatus, cur.BuildGeneration, base.BuildGeneration, done); s != last {
+			last = s
 			fmt.Fprintf(errw, "status: %s\n", last)
 		}
-		if newBuildDone(base, *cur) {
+		if done {
 			return o.finish(cmd, c, acct, *cur)
 		}
 		select {
