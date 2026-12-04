@@ -65,7 +65,19 @@ func fakeCloudflared(t *testing.T, body string) (bin, argsFile string) {
 	return bin, argsFile
 }
 
+// noNetworkLookup makes the public-DNS wait answer at once, so the tests
+// neither need the network nor wait for it.
+func noNetworkLookup(t *testing.T, resolves bool) *[]string {
+	t.Helper()
+	old := shareLookup
+	var asked []string
+	shareLookup = func(_ context.Context, host string) bool { asked = append(asked, host); return resolves }
+	t.Cleanup(func() { shareLookup = old })
+	return &asked
+}
+
 func TestRunSharePrintsTheAddressAndStopsAtTheDeadline(t *testing.T) {
+	asked := noNetworkLookup(t, true)
 	bin, argsFile := fakeCloudflared(t, `
 echo "INF Requesting new quick Tunnel on trycloudflare.com..." >&2
 echo "INF |  https://quiet-river-test.trycloudflare.com  |" >&2
@@ -89,6 +101,9 @@ while :; do sleep 0.1; done
 			t.Errorf("output lacks %q:\n%s", want, got)
 		}
 	}
+	if len(*asked) == 0 || (*asked)[0] != "quiet-river-test.trycloudflare.com" {
+		t.Errorf("public DNS asked about %v, want the tunnel's host before printing it", *asked)
+	}
 	args, _ := os.ReadFile(argsFile)
 	if !strings.Contains(string(args), "--url http://127.0.0.1 --http-host-header web.localhost") {
 		t.Errorf("cloudflared args = %q, want the origin and the Host header", args)
@@ -96,6 +111,7 @@ while :; do sleep 0.1; done
 }
 
 func TestRunShareReportsATunnelThatNeverCameUp(t *testing.T) {
+	noNetworkLookup(t, true)
 	bin, _ := fakeCloudflared(t, `
 echo "ERR failed to request quick Tunnel: dial tcp: no route to host" >&2
 exit 1

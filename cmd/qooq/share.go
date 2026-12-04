@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -145,6 +146,13 @@ func runShare(ctx context.Context, bin, name, origin, host string, forDur time.D
 	for {
 		select {
 		case u := <-found:
+			// Printed only once public DNS has the new name. Opened sooner,
+			// the lookup fails and this machine's resolver remembers that
+			// failure for minutes, so the address seems broken here while it
+			// works everywhere else.
+			if !waitPublished(ctx, u, 30*time.Second) && ctx.Err() == nil {
+				fmt.Fprintln(out, "(the address is not in public DNS yet; if it does not open, try again in a minute)")
+			}
 			fmt.Fprintf(out, "\nshared: %s\n\n", u)
 			fmt.Fprintf(out, "Anyone with this address can reach %s until you stop sharing.\n", name)
 			if forDur > 0 {
@@ -169,6 +177,44 @@ func runShare(ctx context.Context, bin, name, origin, host string, forDur time.D
 			}
 			fmt.Fprintf(out, "\nstopped sharing %s: the address no longer works\n", name)
 			return nil
+		}
+	}
+}
+
+// shareLookup reports whether host resolves on a public DNS server. It asks
+// 1.1.1.1 directly rather than the system resolver: asking the system one
+// before the name exists is what makes it cache the failure. A var so tests
+// can answer without the network.
+var shareLookup = func(ctx context.Context, host string) bool {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, "1.1.1.1:53")
+	}}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := r.LookupHost(ctx, host)
+	return err == nil && len(addrs) > 0
+}
+
+// waitPublished polls shareLookup until the URL's host resolves, ctx ends or
+// limit passes. It reports whether the host resolved.
+func waitPublished(ctx context.Context, rawURL string, limit time.Duration) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	deadline := time.Now().Add(limit)
+	for {
+		if shareLookup(ctx, u.Hostname()) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Second):
 		}
 	}
 }
