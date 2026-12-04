@@ -55,6 +55,6 @@ func newRootCmd() *cobra.Command {
 	// when the flags are parsed.
 	token = os.Getenv("QOOQ_TOKEN")
 
-	root.AddCommand(upCmd(), downCmd(), statusCmd(), systemCmd(), componentCmd(), groupCmd(), imageCmd(), watchCmd(), stackCmd(), composeCmd(), skillCmd(), serviceCmd(), manifestCmd(), initCmd(), authCmd(), projectCmd(), deployDirCmd(), secretCmd(), configCmd(), mcpCmd())
+	root.AddCommand(upCmd(), downCmd(), statusCmd(), systemCmd(), componentCmd(), groupCmd(), imageCmd(), watchCmd(), stackCmd(), composeCmd(), skillCmd(), serviceCmd(), manifestCmd(), initCmd(), authCmd(), projectCmd(), deployDirCmd(), secretCmd(), configCmd(), mcpCmd(), shareCmd(), snapshotCmd())
 	return root
 }
