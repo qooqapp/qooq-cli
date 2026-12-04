@@ -4,11 +4,11 @@ BIN := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -X main.version=$(VERSION)
 
-.PHONY: all build vet test check clean version
+.PHONY: all build vet test check clean version workspace bump-qooq
 
 all: build
 
-## build: 編譯 qooq CLI 到 bin/qooq（需要 qooq repo checkout 在 ../qooq，go.mod 有 replace）
+## build: 編譯 qooq CLI 到 bin/qooq。用 go.mod 釘的 qooq 版本；有 go.work（make workspace）時改用 ../qooq 的原始碼
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/qooq ./cmd/qooq
 
@@ -39,7 +39,21 @@ check: vet
 	  fi
 	@echo "check: qooq CLI 不得沾 gin/fx/gorm/go-git/docker SDK"
 	@! go list -deps ./cmd/qooq | grep -E 'gin-gonic|uber.org/fx|gorm|go-git|docker/docker'
+	@echo "check: go.mod 不得有 replace（release 必須能從釘住的版本重現）"
+	@! grep -nE '^replace|^[[:space:]]*github.com/qooqapp/qooq[[:space:]]*=>' go.mod
 	@echo "check: OK"
+
+## workspace: 本機開發用——建 go.work 讓 build 改吃 ../qooq 的原始碼（go.work 不進 git）
+workspace:
+	@[ -d ../qooq ] || { echo "../qooq 不存在：先把 qooq clone 到旁邊"; exit 1; }
+	@[ -f go.work ] || go work init . ../qooq
+	@echo "go.work 指向 ../qooq；不想用時刪掉 go.work 或加 GOWORK=off"
+
+## bump-qooq: 改釘 qooq 版本，例 make bump-qooq V=v0.7.7（qooq 要先發版）
+bump-qooq:
+	@[ -n "$(V)" ] || { echo "用法：make bump-qooq V=v0.7.7"; exit 1; }
+	GOWORK=off go get github.com/qooqapp/qooq@$(V)
+	GOWORK=off go mod tidy
 
 clean:
 	rm -rf $(BIN)

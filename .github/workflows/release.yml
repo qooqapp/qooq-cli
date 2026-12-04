@@ -18,18 +18,9 @@ jobs:
           # tag, which it cannot see in a shallow clone.
           fetch-depth: 0
 
-      # go.mod points at github.com/qooqapp/qooq through a `replace` to a
-      # sibling directory, so the CLI cannot be built without it.
-      #
-      # ref is spelled out rather than left to the default branch: a v* tag is
-      # the standalone line, so it pairs with qooq's main. Leaving it implicit
-      # worked only because main happens to be the default, which is a fact
-      # about repository settings rather than about these two lines.
-      - uses: actions/checkout@v5
-        with:
-          repository: qooqapp/qooq
-          path: qooq
-          ref: main
+      # No qooq checkout: go.mod pins the qooq version this CLI is built
+      # against, so a release is reproducible from its tag alone. (It used to
+      # build against whatever qooq's main was at the time of tagging.)
 
       # Tags are not branch-scoped, so `git tag v1.2.3` on a side-branch commit
       # arrives here exactly like one on main, and goreleaser would publish an

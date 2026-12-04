@@ -10,3 +10,7 @@ dist/
 # AI 開發筆記（給 Claude Code 等 agent 讀的本機檔，不進公開 repo）
 CLAUDE.md
 .claude/
+
+# 本機開發用的 workspace（make workspace），指向 ../qooq；release 一律用 go.mod 釘的版本
+go.work
+go.work.sum
