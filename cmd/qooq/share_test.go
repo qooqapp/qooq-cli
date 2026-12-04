@@ -125,3 +125,15 @@ exit 1
 		t.Fatalf("printed an address it never got:\n%s", out.String())
 	}
 }
+
+func TestRunShareExplainsARateLimit(t *testing.T) {
+	noNetworkLookup(t, true)
+	bin, _ := fakeCloudflared(t, `
+echo "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed" >&2
+exit 1
+`)
+	err := runShare(context.Background(), bin, "web", "http://127.0.0.1:19001", "", 0, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "try again in a while") || !strings.Contains(err.Error(), "status 429") {
+		t.Fatalf("err = %v, want a plain explanation and cloudflared's own line", err)
+	}
+}

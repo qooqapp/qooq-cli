@@ -163,7 +163,15 @@ func runShare(ctx context.Context, bin, name, origin, host string, forDur time.D
 			found = nil // keep waiting for the end, not for another address
 		case err := <-exited:
 			if found != nil {
-				return fmt.Errorf("cloudflared exited before giving an address (%v):\n  %s", err, strings.Join(tail, "\n  "))
+				why := ""
+				for _, l := range tail {
+					if strings.Contains(l, "status 429") {
+						// Account-less tunnels are rate limited per network,
+						// and the raw line reads like a fault in qooq.
+						why = "Cloudflare is limiting how often this network can open quick tunnels; try again in a while.\n"
+					}
+				}
+				return fmt.Errorf("%scloudflared exited before giving an address (%v):\n  %s", why, err, strings.Join(tail, "\n  "))
 			}
 			fmt.Fprintln(out, "stopped sharing (the tunnel closed)")
 			return nil
