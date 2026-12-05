@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,5 +73,42 @@ func writeExe(t *testing.T, dir, name string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Rootless is reported under different keys by the two CLIs; docker info is
+// also what answers for Podman behind DOCKER_HOST.
+func TestEngineRootless(t *testing.T) {
+	for _, c := range []struct {
+		cli, out string
+		want     bool
+	}{
+		{"podman", "true", true},
+		{"podman", "false", false},
+		{"docker", `["name=seccomp,profile=default","name=rootless"]`, true},
+		{"docker", `["name=seccomp,profile=builtin","name=cgroupns"]`, false},
+	} {
+		dir := t.TempDir()
+		script := "#!/bin/sh\necho '" + c.out + "'\n"
+		if err := os.WriteFile(filepath.Join(dir, c.cli), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		if got := engineRootless(); got != c.want {
+			t.Errorf("%s answering %s: rootless = %v, want %v", c.cli, c.out, got, c.want)
+		}
+	}
+}
+
+// A port this process can bind is one a rootless engine can publish too.
+func TestRootlessCannotPublishAFreePort(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	if rootlessCannotPublish(localConfig{Access: "local"}, port) {
+		t.Fatal("a free port was reported unpublishable")
 	}
 }

@@ -128,6 +128,38 @@ func ingressPortBusy(c localConfig, port int) bool {
 	return !ownProxyHolds(port)
 }
 
+// rootlessCannotPublish reports whether the engine cannot publish port
+// because it runs as this user. ingressPortBusy ignores "permission denied"
+// on purpose — a root docker daemon publishes the port, not this process —
+// but a rootless engine (Podman's default, or rootless Docker) is this user,
+// and on Linux it can no more publish a port below 1024 than this process
+// can bind one. The proxy would then never start, and every app would be
+// left with an address nobody answers on.
+var rootlessCannotPublish = func(c localConfig, port int) bool {
+	host := "0.0.0.0"
+	if c.access() == accessLocal {
+		host = "127.0.0.1"
+	}
+	ln, err := net.Listen("tcp4", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err == nil {
+		ln.Close()
+		return false
+	}
+	return errors.Is(err, syscall.EACCES) && engineRootless()
+}
+
+// engineRootless asks the engine whether it runs rootless. podman info and
+// docker info (which also answers for Podman behind DOCKER_HOST) report it
+// differently.
+func engineRootless() bool {
+	if containerCLI() == "podman" {
+		out, err := engineCmd("info", "--format", "{{.Host.Security.Rootless}}").Output()
+		return err == nil && strings.TrimSpace(string(out)) == "true"
+	}
+	out, err := engineCmd("info", "--format", "{{json .SecurityOptions}}").Output()
+	return err == nil && strings.Contains(string(out), "rootless")
+}
+
 // ingressProxyName is qooqd's proxy component (internal/ingress.ComponentName
 // in the qooq repository, which this module cannot import).
 const ingressProxyName = "qooq-ingress"

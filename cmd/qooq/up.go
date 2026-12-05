@@ -227,6 +227,11 @@ containers instead, but needs the compose files from the qooq repository.`,
 				fmt.Printf("note: port %d is in use by another program, so apps are reached at IP:port this time.\n"+
 					"      to use <name>.localhost, pick a free port: qooq config set ingress.port 8080\n", port)
 				port = 0
+			} else if port > 0 && !alreadyUp && rootlessCannotPublish(cfg, port) {
+				fmt.Printf("note: the container engine runs rootless and cannot publish port %d, so apps are reached at IP:port this time.\n"+
+					"      to use <name>.localhost, pick a port from 1024 up: qooq config set ingress.port 8080\n"+
+					"      (or let unprivileged programs use it: sudo sysctl net.ipv4.ip_unprivileged_port_start=%d)\n", port, port)
+				port = 0
 			}
 			// The settings first, the caller's --qooqd-arg after: for a flag
 			// given twice the last value wins.
