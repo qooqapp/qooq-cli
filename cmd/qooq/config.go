@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -134,13 +133,20 @@ func ingressPortBusy(c localConfig, port int) bool {
 const ingressProxyName = "qooq-ingress"
 
 // ownProxyHolds reports whether the container publishing port is qooq's own
-// ingress proxy. Without a docker CLI to ask it says no, which leaves the
+// ingress proxy. Without an engine CLI to ask it says no, which leaves the
 // port treated as taken, as before.
+//
+// The port is matched in the listing rather than with a publish= filter,
+// which podman's ps does not have (it rejects the whole command).
 var ownProxyHolds = func(port int) bool {
-	out, err := exec.Command("docker", "ps", "-q",
-		"--filter", "name=^/?"+ingressProxyName+"$",
-		"--filter", "publish="+strconv.Itoa(port)).Output()
-	return err == nil && strings.TrimSpace(string(out)) != ""
+	out, err := engineCmd("ps", "--filter", "name=^/?"+ingressProxyName+"$", "--format", "{{.Ports}}").Output()
+	return err == nil && publishes(string(out), port)
+}
+
+// publishes reports whether a ps Ports column ("0.0.0.0:80->80/tcp, ...")
+// lists port as a host port.
+func publishes(ports string, port int) bool {
+	return strings.Contains(ports, ":"+strconv.Itoa(port)+"->")
 }
 
 func describeAccess(c localConfig) string {

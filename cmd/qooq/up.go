@@ -291,9 +291,9 @@ containers instead, but needs the compose files from the qooq repository.`,
 	return cmd
 }
 
-// checkDocker reports whether the container runtime is reachable, by asking
-// docker rather than by guessing from the presence of a socket file, and
-// returns the endpoint the daemons should use.
+// checkDocker reports whether the container engine (docker, or podman when
+// only podman is installed) is reachable, and returns the endpoint the daemons
+// should use.
 //
 // The endpoint matters because the docker CLI and the daemons find docker
 // differently: the CLI reads *contexts*, while the Go SDK the daemons use
@@ -306,22 +306,33 @@ containers instead, but needs the compose files from the qooq repository.`,
 // Empty means "nothing to override": DOCKER_HOST is already set, or the
 // context could not be read, in which case the daemons keep their own default.
 func checkDocker() (string, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
-		return "", fmt.Errorf("docker is not installed (or not on your PATH), and qooq needs it to run your apps.\n" +
+	cli := containerCLI()
+	if cli == "" {
+		return "", fmt.Errorf("no container engine found (docker or podman), and qooq needs one to run your apps.\n" +
 			"  Install one of these, open it once, then run qooq up again:\n" +
 			"    Docker Desktop  https://www.docker.com/products/docker-desktop/\n" +
 			"    OrbStack (Mac)  https://orbstack.dev\n" +
+			"    Podman          https://podman.io/docs/installation\n" +
 			"    Linux           https://docs.docker.com/engine/install/")
 	}
-	if out, err := exec.Command("docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
-		return "", fmt.Errorf("docker is installed but not responding — start Docker Desktop or OrbStack and try again\n  docker said: %s",
-			strings.TrimSpace(firstLine(string(out))))
+	// Asked, not guessed from a socket file existing. The two report their
+	// version under different template keys.
+	format, hint := "{{.ServerVersion}}", "start Docker Desktop or OrbStack"
+	if cli == "podman" {
+		format, hint = "{{.Version.Version}}", "on a Mac, start its machine (podman machine start)"
+	}
+	if out, err := engineCmd("info", "--format", format).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%s is installed but not responding — %s and try again\n  %s said: %s",
+			cli, hint, cli, strings.TrimSpace(firstLine(string(out))))
 	}
 
 	// An explicit DOCKER_HOST is the operator's decision and is inherited by
 	// the daemons anyway; do not second-guess it.
 	if os.Getenv("DOCKER_HOST") != "" {
 		return "", nil
+	}
+	if cli == "podman" {
+		return podmanEndpoint()
 	}
 	out, err := exec.Command("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}").Output()
 	if err != nil {

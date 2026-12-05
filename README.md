@@ -329,7 +329,8 @@ qooq down && qooq service install
 
 Two things it handles that a hand-written unit usually does not: the docker
 endpoint (OrbStack, Colima and Rancher Desktop record a non-standard socket in
-a docker *context*, which the daemons do not read — so it is resolved at
+a docker *context*, and Podman serves its socket from a machine VM or a
+systemd user socket; the daemons read neither — so it is resolved at
 install time and written into the unit, meaning **docker should be running when
 you install**), and the boot race (qooqd exits when docker is unreachable, and
 docker is usually a few seconds behind it, so both unit types retry every 10s).

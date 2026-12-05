@@ -392,6 +392,10 @@ func dockerEndpointForService() string {
 	if h := os.Getenv("DOCKER_HOST"); h != "" {
 		return h
 	}
+	if containerCLI() == "podman" {
+		h, _ := podmanEndpoint()
+		return h
+	}
 	out, err := exec.Command("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}").Output()
 	if err != nil {
 		return ""

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -203,7 +202,7 @@ func saveSnapshot(container string, kind dbKind, file string) (int64, error) {
 		}
 	}()
 	var stderr strings.Builder
-	c := exec.Command("docker", dockerExecArgs(container, kind.dumpScript(), false)...)
+	c := engineCmd(dockerExecArgs(container, kind.dumpScript(), false)...)
 	c.Stdout = tmp
 	c.Stderr = &stderr
 	if err := c.Run(); err != nil {
@@ -250,7 +249,7 @@ func snapshotRestoreCmd() *cobra.Command {
 				return err
 			}
 			var stderr strings.Builder
-			c := exec.Command("docker", dockerExecArgs(container, kind.restoreScript(), true)...)
+			c := engineCmd(dockerExecArgs(container, kind.restoreScript(), true)...)
 			c.Stdin = in
 			c.Stderr = &stderr
 			if err := c.Run(); err != nil {
