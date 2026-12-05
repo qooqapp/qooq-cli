@@ -155,6 +155,10 @@ func runShare(ctx context.Context, bin, name, origin, host string, forDur time.D
 			}
 			fmt.Fprintf(out, "\nshared: %s\n\n", u)
 			fmt.Fprintf(out, "Anyone with this address can reach %s until you stop sharing.\n", name)
+			// Seen on a real machine: the tunnel answered through public DNS
+			// while the machine's own resolver (a VPN's DNS and two servers it
+			// could not reach) kept failing the brand-new name for minutes.
+			fmt.Fprintln(out, "A new address can take a minute to open on this machine; other devices usually open it at once.")
 			if forDur > 0 {
 				fmt.Fprintf(out, "Stops in %s, or press Ctrl-C.\n", forDur)
 			} else {
