@@ -261,6 +261,22 @@ It runs the same detection the watcher runs on a repo that arrives without a
 manifest, so what you get here and what qooq would have generated cannot drift
 apart.
 
+### `qooq detector` — teach qooq a kind of project it does not recognize
+
+A custom project type is `~/.qooq/detectors/<name>/` holding `detector.yaml`
+(which files mark the project, its port) and `Dockerfile.tmpl` (how to build
+it). A repo with those files then deploys without a Dockerfile, and `qooq init`
+writes `build.template: <name>` for it. The watcher `qooq up` starts reads the
+same directory before every build, so a new type needs no restart. Only this
+machine's owner adds them; nothing in a repository is read as one. Format and
+rules: "Custom Project Types" in qooq's docs/DEPLOY-CONFIG.md.
+
+| Command | Args | Description |
+|---|---|---|
+| `detector new <name>` | type name | create the directory with both files to fill in |
+| `detector ls` | — | the types in use, in matching order, and any that failed to load and why |
+| `detector test [dir]` | directory (default `.`) | which type matches, the `qooq.yaml` it would generate and, for a custom type, the Dockerfile; deploys nothing |
+
 ### `qooq manifest` — check a qooq.yaml before you push it
 
 Validates an app manifest locally. Like `skill`, it never talks to a daemon —

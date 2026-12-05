@@ -81,6 +81,9 @@ func watcherDaemon() daemon {
 				// Without it `qooq deploy .` archives land in an uploads/ under
 				// whatever directory `qooq up` was run from.
 				"QOOQ_WATCHER_UPLOADS_DIR=" + filepath.Join(home, "uploads"),
+				// Custom project types (`qooq detector`); read before every
+				// build, so adding one needs no restart.
+				"QOOQ_WATCHER_DETECTORS_DIR=" + filepath.Join(home, "detectors"),
 			}
 		},
 	}

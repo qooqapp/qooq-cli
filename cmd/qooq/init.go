@@ -65,6 +65,7 @@ func initCmd() *cobra.Command {
 				}
 			}
 
+			useLocalDetectors(cmd.ErrOrStderr())
 			d, err := manifest.Detect(abs, app, "")
 			if err != nil {
 				return err

@@ -44,6 +44,8 @@ func manifestValidateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// A build.template may name one of this machine's custom types.
+			useLocalDetectors(cmd.ErrOrStderr())
 			m, err := manifest.Parse(data)
 			if err != nil {
 				// The error already names the field or the yaml problem; the
