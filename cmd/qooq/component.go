@@ -430,7 +430,13 @@ func lsCmd() *cobra.Command {
 					client.NormalizeNamespace(c.Namespace), c.Name, phaseWithAddrWarning(&c), formatUptime(c.Phase, c.StartedAt),
 					c.Image, formatPorts(c.Ports), shortID(c.ID))
 			}
-			return w.Flush()
+			if err := w.Flush(); err != nil {
+				return err
+			}
+			if note := staleAddrNote(comps); note != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), note)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&sortBy, "sort", "name", "sort by: name (namespace then name), phase, started, image")
@@ -537,7 +543,7 @@ func getCmd() *cobra.Command {
 			if c.AdvertiseHostAtDeploy != "" {
 				fmt.Printf("stale_address:     deployed with %s, this machine is now %s\n",
 					c.AdvertiseHostAtDeploy, c.AdvertiseHostNow)
-				fmt.Printf("                   its env still names the old one; redeploy to update it\n")
+				fmt.Printf("                   its env still names the old one; update it with: %s\n", staleAddrFix)
 			}
 			return nil
 		},
@@ -707,6 +713,29 @@ func shortID(id string) string {
 // failure is that every other signal says fine — the container is up, the
 // probe is green — so a mark that requires already suspecting the cause and
 // running `get` would arrive far too late to be useful.
+// staleAddrFix is the command that rebuilds every app whose configuration
+// names an old address, re-resolving it from the watcher.
+const staleAddrFix = "qooq watch redeploy --stale-addr"
+
+// staleAddrNote is printed under `component ls` when a row is marked
+// (stale addr): the mark says something is wrong, and this says what to run.
+func staleAddrNote(comps []client.ComponentResponse) string {
+	n := 0
+	for i := range comps {
+		if comps[i].AdvertiseHostAtDeploy != "" {
+			n++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	which := "1 app was"
+	if n > 1 {
+		which = fmt.Sprintf("%d apps were", n)
+	}
+	return fmt.Sprintf("\n(stale addr): %s deployed with an address this machine no longer has.\nRedeploy them with: %s", which, staleAddrFix)
+}
+
 func phaseWithAddrWarning(c *client.ComponentResponse) string {
 	if c.AdvertiseHostAtDeploy == "" {
 		return c.Phase

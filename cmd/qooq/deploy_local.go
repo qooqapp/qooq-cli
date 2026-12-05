@@ -230,6 +230,11 @@ func finishLocal(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.
 	}
 }
 
+// printLocal writes the deploy's result to stdout. The url: line is left out
+// when stdout is a terminal: the deployed: / running at: line on stderr names
+// the same addresses right below, and on a screen that read as the URL
+// printed twice. Piped or redirected, stdout keeps it, so a script reading
+// the result still finds the URL there.
 func printLocal(w io.Writer, output string, t *watcherclient.TargetResponse) error {
 	if output == "json" {
 		return writeJSON(w, t)
@@ -239,10 +244,20 @@ func printLocal(w io.Writer, output string, t *watcherclient.TargetResponse) err
 	if t.ComponentPhase != "" {
 		fmt.Fprintf(w, "running:  %s\n", t.ComponentPhase)
 	}
-	if len(t.Endpoints) > 0 {
+	if len(t.Endpoints) > 0 && !isTerminal(w) {
 		fmt.Fprintf(w, "url:      %s\n", strings.Join(t.Endpoints, ", "))
 	}
 	return nil
+}
+
+// isTerminal reports whether w is a terminal a person is reading.
+var isTerminal = func(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // explainLocal turns "nothing is listening" into the one command that fixes
