@@ -42,6 +42,12 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+# A software bill of materials for each archive: the Go modules compiled into
+# the binaries, so someone checking whether a CVE reaches them can look it up
+# instead of guessing. Needs syft on PATH (the release workflow installs it).
+sboms:
+  - artifacts: archive
+
 changelog:
   use: git
   sort: asc

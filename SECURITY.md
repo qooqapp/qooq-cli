@@ -6,3 +6,6 @@ repository's *Security* tab.
 
 The full policy, shared with the daemons, is in
 [qooqapp/qooq's SECURITY.md](https://github.com/qooqapp/qooq/blob/main/SECURITY.md).
+
+Releases from v0.7.6 on carry a build provenance attestation and an SPDX SBOM; check an archive with
+`gh attestation verify <archive> -R qooqapp/qooq-cli`.

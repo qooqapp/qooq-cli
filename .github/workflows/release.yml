@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: write # goreleaser creates the GitHub Release and uploads assets
+  id-token: write # the provenance attestation signs with this run's OIDC identity
+  attestations: write # and stores the attestation on this repository
 
 jobs:
   release:
@@ -48,6 +50,9 @@ jobs:
       - run: make check
         working-directory: qooq-cli
 
+      # goreleaser runs syft for the SBOMs (.goreleaser.yaml `sboms`).
+      - uses: anchore/sbom-action/download-syft@v0.24.3
+
       - uses: goreleaser/goreleaser-action@v7
         with:
           # Pinned, not "~> v2": the config uses archive field names
@@ -59,6 +64,16 @@ jobs:
           workdir: qooq-cli
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Signs every published file: a statement, signed by GitHub with this
+      # workflow's identity, that the file was built from this commit by this
+      # workflow. A checksum only shows the download matches checksums.txt,
+      # which whoever controls the release page can also rewrite; this shows
+      # where the file came from. Check one with
+      #   gh attestation verify <file> -R qooqapp/qooq-cli
+      - uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-checksums: qooq-cli/dist/checksums.txt
 
       # Announce the release in Discord. The webhook URL is a credential —
       # anyone holding it can post to the channel — so it lives in a repository
