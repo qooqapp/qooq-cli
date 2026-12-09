@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +32,9 @@ type daemon struct {
 	// port is where it listens; the health URL and "is it already running"
 	// check are both derived from it.
 	port int
+	// host is where the health check connects; empty means 127.0.0.1. Only
+	// differs when an env file moves the daemon to another address.
+	host string
 	// healthPath differs between the two: qooqd serves its health endpoint
 	// under /v1, the watcher (a weedbox service) at the root.
 	healthPath string
@@ -176,7 +180,11 @@ func listening(port int) bool {
 
 func healthy(d daemon) bool {
 	c := &http.Client{Timeout: 2 * time.Second}
-	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d%s", d.port, d.healthPath))
+	host := d.host
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	resp, err := c.Get(fmt.Sprintf("http://%s%s", net.JoinHostPort(host, strconv.Itoa(d.port)), d.healthPath))
 	if err != nil {
 		return false
 	}

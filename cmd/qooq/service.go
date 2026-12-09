@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -118,7 +120,9 @@ func esc(s string) string {
 }
 
 // envFile, when set, becomes EnvironmentFile= — after the Environment= lines,
-// and systemd lets the file's values win over them. It is how a qooq Cloud node gets
+// and systemd lets the file's values win over them. Flags are different: qooqd
+// lets a flag beat its environment variable, so a generated flag whose variable
+// the file sets is left off the command line, or the file would lose. It is how a qooq Cloud node gets
 // the settings this command knows nothing about (the two watcher tokens,
 // untrusted_repos, the container and build limits) without anyone editing a
 // generated file that the next install would overwrite.
@@ -126,7 +130,11 @@ func systemdUnit(home string, d daemon, bin string, dockerEndpoint, envFile stri
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Unit]\nDescription=%s (qooq)\nAfter=network-online.target\nWants=network-online.target\n\n", d.name)
 	b.WriteString("[Service]\nType=simple\n")
-	fmt.Fprintf(&b, "ExecStart=%s\n", systemdArgs(append([]string{bin}, d.args(home)...)))
+	args := d.args(home)
+	if envFile != "" {
+		args = dropFlagsSetByEnv(args, readEnvFile(envFile))
+	}
+	fmt.Fprintf(&b, "ExecStart=%s\n", systemdArgs(append([]string{bin}, args...)))
 	fmt.Fprintf(&b, "WorkingDirectory=%s\n", home)
 	for _, kv := range serviceEnv(home, d, dockerEndpoint) {
 		fmt.Fprintf(&b, "Environment=%s\n", systemdValue(kv))
@@ -232,7 +240,11 @@ unless lingering is enabled:  loginctl enable-linger $USER`,
 
 			daemons := []daemon{qooqdDaemon(extra)}
 			if !noWatcher {
-				daemons = append(daemons, watcherDaemon())
+				w := watcherDaemon()
+				if envFile != "" {
+					w = watcherAtEnvAddress(w, readEnvFile(envFile))
+				}
+				daemons = append(daemons, w)
 			}
 
 			// A running daemon and a service that is about to start one both
@@ -291,6 +303,10 @@ unless lingering is enabled:  loginctl enable-linger $USER`,
 			// command is that nobody will be watching the next time.
 			for _, d := range daemons {
 				if !waitHealthy(d, 60*time.Second) {
+					if runtime.GOOS == "linux" {
+						return fmt.Errorf("%s did not become healthy within 60s (checked http://%s)\nsee: journalctl --user -u %s -n 50",
+							d.name, net.JoinHostPort(healthHost(d), strconv.Itoa(d.port)), d.name)
+					}
 					return fmt.Errorf("%s did not become healthy within 60s\n--- last lines of %s ---\n%s",
 						d.name, logFile(home, d), tailFile(logFile(home, d), 15))
 				}
@@ -461,4 +477,87 @@ func waitHealthy(d daemon, within time.Duration) bool {
 		time.Sleep(500 * time.Millisecond)
 	}
 	return false
+}
+
+// flagEnv is qooqd's flag-to-variable table (cmd/qooqd/main.go buildFlagEnv in
+// the qooq repo); only the flags this CLI generates need to be here.
+var flagEnv = map[string]string{
+	"build-cache-max":    "QOOQ_BUILD_CACHE_MAX",
+	"ingress":            "QOOQ_INGRESS",
+	"ingress-http-port":  "QOOQ_INGRESS_HTTP_PORT",
+	"ingress-tls":        "QOOQ_INGRESS_TLS",
+	"ingress-tls-issuer": "QOOQ_INGRESS_TLS_ISSUER",
+	"ingress-bind-ip":    "QOOQ_INGRESS_BIND_IP",
+	"publish-ip":         "QOOQ_PUBLISH_IP",
+}
+
+// dropFlagsSetByEnv removes the flags whose environment variable env sets.
+// A flag token is followed by a value unless the next token is another flag.
+func dropFlagsSetByEnv(args []string, env map[string]string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name := strings.TrimLeft(a, "-")
+		name, _, hasValue := strings.Cut(name, "=")
+		if v, ok := flagEnv[name]; ok && strings.HasPrefix(a, "-") {
+			if _, set := env[v]; set {
+				if !hasValue && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+				}
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// readEnvFile reads KEY=VALUE lines the way systemd's EnvironmentFile= does
+// for the common cases: blank lines and # or ; comments skipped, one pair of
+// surrounding quotes removed. An unreadable file yields an empty map.
+func readEnvFile(path string) map[string]string {
+	env := map[string]string{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return env
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		}
+		env[strings.TrimSpace(k)] = v
+	}
+	return env
+}
+
+// watcherAtEnvAddress points the watcher's health check at where the env file
+// says it listens; a wildcard bind is reached through loopback.
+func watcherAtEnvAddress(d daemon, env map[string]string) daemon {
+	if h, ok := env["QOOQ_WATCHER_HTTP_HOST"]; ok {
+		switch strings.Trim(h, "[]") {
+		case "", "0.0.0.0", "::":
+		default:
+			d.host = strings.Trim(h, "[]")
+		}
+	}
+	if p, err := strconv.Atoi(env["QOOQ_WATCHER_HTTP_PORT"]); err == nil && p > 0 {
+		d.port = p
+	}
+	return d
+}
+
+func healthHost(d daemon) string {
+	if d.host == "" {
+		return "127.0.0.1"
+	}
+	return d.host
 }
