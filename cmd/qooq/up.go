@@ -285,7 +285,7 @@ containers instead, but needs the compose files from the qooq repository.`,
 			if unauthenticated {
 				// Started by a qooq from before the local token: it still
 				// answers anyone on this machine, containers included.
-				fmt.Println("\nnote: the running qooq has no API token (started by an older version); turn authentication on with: qooq down && qooq up")
+				fmt.Println("\nnote: the running qooq has no API token (started by an older version); turn authentication on with: " + authRestartHint(daemons))
 			}
 
 			if alreadyUp {
@@ -594,4 +594,19 @@ func statusCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// authRestartHint is how to restart qooq so it picks up the local token.
+// Under launchd/systemd `qooq down` is undone at once by the service
+// manager, still with the old unit that carries no token, so an installed
+// service has to be written again instead.
+func authRestartHint(daemons []daemon) string {
+	for _, d := range daemons {
+		if p, err := serviceUnitPath(d); err == nil {
+			if _, err := os.Stat(p); err == nil {
+				return "qooq service uninstall && qooq service install"
+			}
+		}
+	}
+	return "qooq down && qooq up"
 }
