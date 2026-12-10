@@ -3,8 +3,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -55,6 +57,23 @@ func newRootCmd() *cobra.Command {
 	// when the flags are parsed.
 	token = os.Getenv("QOOQ_TOKEN")
 
+	// The daemons are released from another repo, so the CLI's own number
+	// alone reads like "not updated" right after an upgrade.
+	cobra.AddTemplateFunc("daemonVersion", daemonVersionLine)
+	root.SetVersionTemplate("qooq version {{.Version}}\n{{daemonVersion}}")
+
 	root.AddCommand(upCmd(), downCmd(), statusCmd(), systemCmd(), componentCmd(), groupCmd(), imageCmd(), watchCmd(), stackCmd(), composeCmd(), skillCmd(), serviceCmd(), manifestCmd(), initCmd(), authCmd(), projectCmd(), deployDirCmd(), secretCmd(), configCmd(), mcpCmd(), shareCmd(), snapshotCmd(), detectorCmd())
 	return root
+}
+
+// daemonVersionLine is the qooqd version line for --version, or nothing when
+// no qooqd answers at --addr within a second.
+func daemonVersionLine() string {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	v, err := client.New(addr, client.WithToken(token), client.WithTimeout(time.Second)).Version(ctx)
+	if err != nil || v.Version == "" {
+		return ""
+	}
+	return fmt.Sprintf("qooqd version %s (%s)\n", v.Version, addr)
 }

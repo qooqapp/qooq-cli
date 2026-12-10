@@ -37,9 +37,12 @@ import (
 // running qooq on your own machine never involves signing in at all.
 
 // defaultControlAddr matches the rest of the CLI's defaults, which all point at
-// a daemon on this machine. There is no hosted address to default to yet; when
-// there is, this is the one line that changes.
+// a server on this machine. qooq Cloud is invitation-only for now, so it is
+// named in help (cloudAddr) rather than made the default.
 const defaultControlAddr = "http://127.0.0.1:8080"
+
+// cloudAddr is the hosted qooq Cloud, named in help so nobody has to guess it.
+const cloudAddr = "https://qooqapp.com"
 
 // loginTimeout bounds how long the listener waits. Long enough to create an
 // account with a provider on the way through, short enough that an abandoned
@@ -58,7 +61,10 @@ func authCmd() *cobra.Command {
 		Long: "Opens a page where you pick Google, GitHub or whichever provider\n" +
 			"qooq Cloud offers, and stores the token it issues.\n\n" +
 			"On a machine with no browser — a server over SSH, a container —\n" +
-			"use --with-token and paste a token from the console instead.",
+			"use --with-token and paste a token from the console instead.\n\n" +
+			"qooq Cloud is at " + cloudAddr + ":\n" +
+			"  qooq auth login --control-addr " + cloudAddr + "\n" +
+			"Later commands use the address you last signed in to.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if withToken {

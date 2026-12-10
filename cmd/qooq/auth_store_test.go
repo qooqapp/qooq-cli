@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,5 +178,15 @@ func TestControlAddrFollowsTheLastSignIn(t *testing.T) {
 	t.Setenv("QOOQ_CONTROL_ADDR", "http://env:2")
 	if got := controlAddr(""); got != "http://env:2" {
 		t.Errorf("env must win over the store: got %s", got)
+	}
+}
+
+func TestLoginHelpNamesTheCloudAddress(t *testing.T) {
+	login, _, err := newRootCmd().Find([]string{"auth", "login"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(login.Long, "--control-addr "+cloudAddr) {
+		t.Errorf("auth login --help does not say where qooq Cloud is:\n%s", login.Long)
 	}
 }
