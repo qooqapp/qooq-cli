@@ -267,7 +267,7 @@ func explainLocal(err error) error {
 		return fmt.Errorf("qooq is not running on this machine (nothing answered at %s): start it with `qooq up`, or deploy to the cloud with `qooq deploy --cloud`", watcherAddr)
 	}
 	if watcherclient.StatusCode(err) == http.StatusUnauthorized {
-		return fmt.Errorf("qooq-watcher at %s wants a token: set QOOQ_WATCHER_TOKEN", watcherAddr)
+		return fmt.Errorf("qooq-watcher at %s rejected the request (401): set QOOQ_WATCHER_TOKEN to the token it was started with (`qooq up` keeps it in $QOOQ_HOME/token)", watcherAddr)
 	}
 	return err
 }

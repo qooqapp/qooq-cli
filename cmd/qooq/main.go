@@ -18,7 +18,9 @@ const defaultAddr = "http://127.0.0.1:7777"
 
 var addr, token string
 
-func newClient() *client.Client { return client.New(addr, client.WithToken(token)) }
+// newClient talks to qooqd. With no --token / QOOQ_TOKEN it uses the token
+// `qooq up` keeps in $QOOQ_HOME/token, but only for a loopback --addr.
+func newClient() *client.Client { return client.New(addr, client.WithToken(tokenFor(addr, token))) }
 
 // version is injected at build time with -ldflags -X main.version (see the
 // Makefile and .goreleaser.yaml). "dev" is the honest answer for a binary
@@ -50,7 +52,7 @@ func newRootCmd() *cobra.Command {
 		envAddr = defaultAddr
 	}
 	root.PersistentFlags().StringVar(&addr, "addr", envAddr, "qooqd base URL")
-	root.PersistentFlags().StringVar(&token, "token", "", "bearer token for qooqd API (default: QOOQ_TOKEN env)")
+	root.PersistentFlags().StringVar(&token, "token", "", "bearer token for qooqd API (default: QOOQ_TOKEN env, else $QOOQ_HOME/token for a loopback --addr)")
 	// The env value goes into the variable, not the flag's default: cobra
 	// prints a flag's default in every --help, and a default read from the
 	// environment printed the token itself. --token still overrides this
@@ -71,7 +73,7 @@ func newRootCmd() *cobra.Command {
 func daemonVersionLine() string {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	v, err := client.New(addr, client.WithToken(token), client.WithTimeout(time.Second)).Version(ctx)
+	v, err := client.New(addr, client.WithToken(tokenFor(addr, token)), client.WithTimeout(time.Second)).Version(ctx)
 	if err != nil || v.Version == "" {
 		return ""
 	}

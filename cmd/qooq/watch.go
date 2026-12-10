@@ -27,7 +27,7 @@ const defaultWatcherAddr = "http://127.0.0.1:7778"
 var watcherAddr, watcherToken string
 
 func newWatcherClient() *watcherclient.Client {
-	return watcherclient.New(watcherAddr, watcherclient.WithToken(watcherToken))
+	return watcherclient.New(watcherAddr, watcherclient.WithToken(tokenFor(watcherAddr, watcherToken)))
 }
 
 // watchCmd is the `qooq watch` subtree: manage qooq-watcher GitOps targets.
@@ -41,7 +41,7 @@ func watchCmd() *cobra.Command {
 		envAddr = defaultWatcherAddr
 	}
 	cmd.PersistentFlags().StringVar(&watcherAddr, "watcher-addr", envAddr, "qooq-watcher base URL (default: QOOQ_WATCHER_ADDR env)")
-	cmd.PersistentFlags().StringVar(&watcherToken, "watcher-token", "", "bearer token for qooq-watcher API (default: QOOQ_WATCHER_TOKEN env)")
+	cmd.PersistentFlags().StringVar(&watcherToken, "watcher-token", "", "bearer token for qooq-watcher API (default: QOOQ_WATCHER_TOKEN env, else $QOOQ_HOME/token for a loopback --watcher-addr)")
 	watcherToken = os.Getenv("QOOQ_WATCHER_TOKEN") // not the flag default: --help prints that (see main.go)
 
 	cmd.AddCommand(watchLogsCmd(), watchBuildLogCmd())

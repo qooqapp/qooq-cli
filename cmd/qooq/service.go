@@ -79,7 +79,11 @@ func serviceEnv(home string, d daemon, dockerEndpoint string) []string {
 	return env
 }
 
-func launchdPlist(home string, d daemon, bin string, dockerEndpoint string) string {
+// secrets are the token variables (daemonAuthEnv). launchd has no
+// EnvironmentFile, so they go into the plist, and the plist is written 0600
+// (writePrivateFile): readable by its owner, which is also who launchd runs a
+// LaunchAgent as.
+func launchdPlist(home string, d daemon, bin string, dockerEndpoint string, secrets []string) string {
 	var b strings.Builder
 	b.WriteString(xml.Header)
 	b.WriteString("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
@@ -93,7 +97,7 @@ func launchdPlist(home string, d daemon, bin string, dockerEndpoint string) stri
 	b.WriteString("  </array>\n")
 
 	b.WriteString("  <key>EnvironmentVariables</key>\n  <dict>\n")
-	for _, kv := range serviceEnv(home, d, dockerEndpoint) {
+	for _, kv := range append(serviceEnv(home, d, dockerEndpoint), secrets...) {
 		k, v, _ := strings.Cut(kv, "=")
 		b.WriteString("    <key>" + esc(k) + "</key>\n    <string>" + esc(v) + "</string>\n")
 	}
@@ -126,7 +130,12 @@ func esc(s string) string {
 // the settings this command knows nothing about (the two watcher tokens,
 // untrusted_repos, the container and build limits) without anyone editing a
 // generated file that the next install would overwrite.
-func systemdUnit(home string, d daemon, bin string, dockerEndpoint, envFile string) string {
+//
+// secretsFile is the 0600 file holding the token variables (systemdEnvFile).
+// The unit itself stays world-readable, as unit files are expected to be, so
+// it names the file instead of carrying the values. It is loaded before
+// envFile, so an operator's file still wins.
+func systemdUnit(home string, d daemon, bin string, dockerEndpoint, secretsFile, envFile string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Unit]\nDescription=%s (qooq)\nAfter=network-online.target\nWants=network-online.target\n\n", d.name)
 	b.WriteString("[Service]\nType=simple\n")
@@ -139,6 +148,9 @@ func systemdUnit(home string, d daemon, bin string, dockerEndpoint, envFile stri
 	for _, kv := range serviceEnv(home, d, dockerEndpoint) {
 		fmt.Fprintf(&b, "Environment=%s\n", systemdValue(kv))
 	}
+	if secretsFile != "" {
+		fmt.Fprintf(&b, "EnvironmentFile=%s\n", systemdValue(secretsFile))
+	}
 	if envFile != "" {
 		fmt.Fprintf(&b, "EnvironmentFile=%s\n", systemdValue(envFile))
 	}
@@ -146,6 +158,30 @@ func systemdUnit(home string, d daemon, bin string, dockerEndpoint, envFile stri
 	b.WriteString("Restart=always\nRestartSec=10\n\n")
 	b.WriteString("[Install]\nWantedBy=default.target\n")
 	return b.String()
+}
+
+// serviceSecretsPath is where a systemd unit's token variables live.
+func serviceSecretsPath(home string, d daemon) string {
+	return filepath.Join(home, d.name+".service.env")
+}
+
+// systemdEnvFile renders KEY=VALUE lines for EnvironmentFile=. A value is
+// single-quoted when it is not plainly safe; systemd does no expansion inside
+// single quotes. One that cannot be written that way is refused rather than
+// mangled.
+func systemdEnvFile(env []string) (string, error) {
+	var b strings.Builder
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if strings.ContainsAny(v, "'\n\r") {
+			return "", fmt.Errorf("%s contains a quote or newline, which cannot go into a systemd environment file", k)
+		}
+		if strings.Trim(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != "" {
+			v = "'" + v + "'"
+		}
+		fmt.Fprintf(&b, "%s=%s\n", k, v)
+	}
+	return b.String(), nil
 }
 
 // systemdArgs renders a command line for ExecStart, quoting each argument.
@@ -267,7 +303,26 @@ unless lingering is enabled:  loginctl enable-linger $USER`,
 				fmt.Println("      docker after a reboot, re-run this with docker running.")
 			}
 
+			// The same tokens `qooq up` would give them (daemonAuthEnv),
+			// with the operator's env file read as if exported, so the
+			// generated values agree with whatever that file sets.
+			localToken, err := ensureLocalToken(home)
+			if err != nil {
+				return err
+			}
+			fileEnv := map[string]string{}
+			if envFile != "" {
+				fileEnv = readEnvFile(envFile)
+			}
+			getenv := func(k string) string {
+				if v, ok := fileEnv[k]; ok {
+					return v
+				}
+				return os.Getenv(k)
+			}
+
 			for _, d := range daemons {
+				secrets := daemonAuthEnv(d, getenv, localToken)
 				bin, err := findDaemonBinary(d.binary)
 				if err != nil {
 					return err
@@ -283,14 +338,8 @@ unless lingering is enabled:  loginctl enable-linger $USER`,
 					return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 				}
 
-				var content string
-				if runtime.GOOS == "darwin" {
-					content = launchdPlist(home, d, bin, dockerEndpoint)
-				} else {
-					content = systemdUnit(home, d, bin, dockerEndpoint, envFile)
-				}
-				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-					return fmt.Errorf("write %s: %w", path, err)
+				if err := writeServiceUnit(runtime.GOOS, home, d, bin, dockerEndpoint, envFile, path, secrets); err != nil {
+					return err
 				}
 				fmt.Printf("wrote    %s\n", path)
 
@@ -332,6 +381,33 @@ unless lingering is enabled:  loginctl enable-linger $USER`,
 	return cmd
 }
 
+// writeServiceUnit writes a daemon's unit to path, keeping the token variables
+// readable by the owner only: inside a 0600 plist on macOS, in a 0600
+// EnvironmentFile next to the other state on Linux.
+func writeServiceUnit(goos, home string, d daemon, bin, dockerEndpoint, envFile, path string, secrets []string) error {
+	if goos == "darwin" {
+		if err := writePrivateFile(path, []byte(launchdPlist(home, d, bin, dockerEndpoint, secrets))); err != nil {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+		return nil
+	}
+	secretsFile := ""
+	if len(secrets) > 0 {
+		body, err := systemdEnvFile(secrets)
+		if err != nil {
+			return err
+		}
+		secretsFile = serviceSecretsPath(home, d)
+		if err := writePrivateFile(secretsFile, []byte(body)); err != nil {
+			return fmt.Errorf("write %s: %w", secretsFile, err)
+		}
+	}
+	if err := os.WriteFile(path, []byte(systemdUnit(home, d, bin, dockerEndpoint, secretsFile, envFile)), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
 func serviceUninstallCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "uninstall",
@@ -358,6 +434,11 @@ containers all survive. Start the daemons again with ` + "`qooq up`" + `.`,
 					return fmt.Errorf("remove %s: %w", path, err)
 				}
 				fmt.Printf("removed  %s\n", path)
+				// The unit's token file (Linux). The token itself stays in
+				// $QOOQ_HOME/token for `qooq up` and the CLI.
+				if home, err := qooqHome(); err == nil {
+					_ = os.Remove(serviceSecretsPath(home, d))
+				}
 			}
 			if runtime.GOOS == "linux" && found {
 				_ = exec.Command("systemctl", "--user", "daemon-reload").Run()

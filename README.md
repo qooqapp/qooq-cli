@@ -91,7 +91,12 @@ qooq [global flags] <command> [subcommand] [args] [flags]
 | Flag | Env | Default | Description |
 |---|---|---|---|
 | `--addr` | `QOOQ_ADDR` | `http://127.0.0.1:7777` | qooqd base URL |
-| `--token` | `QOOQ_TOKEN` | *(none)* | bearer token for the qooqd API |
+| `--token` | `QOOQ_TOKEN` | `$QOOQ_HOME/token` for a loopback `--addr`, else *(none)* | bearer token for the qooqd API |
+
+`qooq up` writes a random token to `~/.qooq/token` (`$QOOQ_HOME/token`, mode 0600) on first run and
+starts both daemons with it, so a local install has auth on by default. With no `--token` /
+`--watcher-token` (or their env vars), commands send that token only when the address is loopback
+(`127.0.0.1`, `localhost`, `::1`); a remote address never receives it.
 
 The `watch` command tree has its own pair of flags (see below), since it talks
 to a separate daemon.
@@ -173,7 +178,7 @@ Exactly one of `--image` / `--tar` / `--build` must be set.
 | Flag | Env | Default | Description |
 |---|---|---|---|
 | `--watcher-addr` | `QOOQ_WATCHER_ADDR` | `http://127.0.0.1:7778` | qooq-watcher base URL |
-| `--watcher-token` | `QOOQ_WATCHER_TOKEN` | *(none)* | bearer token for the qooq-watcher API |
+| `--watcher-token` | `QOOQ_WATCHER_TOKEN` | `$QOOQ_HOME/token` for a loopback `--watcher-addr`, else *(none)* | bearer token for the qooq-watcher API |
 
 | Command | Args | Description |
 |---|---|---|

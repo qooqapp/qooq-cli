@@ -34,7 +34,7 @@ func stackCmd() *cobra.Command {
 		envAddr = defaultWatcherAddr
 	}
 	cmd.PersistentFlags().StringVar(&watcherAddr, "watcher-addr", envAddr, "qooq-watcher base URL (default: QOOQ_WATCHER_ADDR env)")
-	cmd.PersistentFlags().StringVar(&watcherToken, "watcher-token", "", "bearer token for qooq-watcher API (default: QOOQ_WATCHER_TOKEN env)")
+	cmd.PersistentFlags().StringVar(&watcherToken, "watcher-token", "", "bearer token for qooq-watcher API (default: QOOQ_WATCHER_TOKEN env, else $QOOQ_HOME/token for a loopback --watcher-addr)")
 	watcherToken = os.Getenv("QOOQ_WATCHER_TOKEN") // not the flag default: --help prints that (see main.go)
 
 	cmd.AddCommand(stackAddCmd(), stackLsCmd(), stackGetCmd(), stackRmCmd(), stackTriggerCmd(), stackResumeCmd(), stackManifestCmd())

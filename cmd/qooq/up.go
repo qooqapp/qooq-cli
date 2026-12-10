@@ -272,10 +272,20 @@ containers instead, but needs the compose files from the qooq repository.`,
 				sharedEnv = append(sharedEnv, "DOCKER_HOST="+dockerEndpoint)
 			}
 
+			var unauthenticated bool
 			for _, d := range daemons {
-				if err := startDaemon(home, d, sharedEnv); err != nil {
+				wasRunning, err := startDaemon(home, d, sharedEnv)
+				if err != nil {
 					return err
 				}
+				if wasRunning && openWithoutToken(d) {
+					unauthenticated = true
+				}
+			}
+			if unauthenticated {
+				// Started by a qooq from before the local token: it still
+				// answers anyone on this machine, containers included.
+				fmt.Println("\nnote: the running qooq has no API token (started by an older version); turn authentication on with: qooq down && qooq up")
 			}
 
 			if alreadyUp {
@@ -364,48 +374,72 @@ func firstLine(s string) string {
 	return s
 }
 
-// inheritedTokenEnv keeps the two daemons agreeing on auth. Both inherit the
-// shell's environment, and qooqd turns auth on when it finds QOOQ_TOKEN — but
-// the watcher reads its qooqd token from QOOQ_WATCHER_QOOQD_TOKEN, so a
-// QOOQ_TOKEN left exported in the shell used to give a qooqd that rejected
-// every build the watcher sent it ("build failed: missing bearer token").
-// An explicit QOOQ_WATCHER_QOOQD_TOKEN still wins.
-func inheritedTokenEnv(d daemon, getenv func(string) string) []string {
-	if d.name != "qooq-watcher" {
-		return nil
+// daemonLaunchEnv is what a daemon gets on top of what it inherits: its own
+// paths and the API tokens. Shared by `qooq up` and `qooq service`, so both
+// start the same daemon.
+//
+// The tokens keep the two daemons agreeing on auth (daemonAuthEnv): qooqd
+// reads QOOQ_TOKEN but the watcher reads its qooqd token from
+// QOOQ_WATCHER_QOOQD_TOKEN, and a QOOQ_TOKEN exported in the shell used to give
+// a qooqd that rejected every build the watcher sent it ("build failed:
+// missing bearer token"). The local token is created here on first use.
+func daemonLaunchEnv(home string, d daemon, getenv func(string) string) ([]string, error) {
+	var env []string
+	if d.env != nil {
+		env = append(env, d.env(home)...)
 	}
-	tok := getenv("QOOQ_TOKEN")
-	if tok == "" || getenv("QOOQ_WATCHER_QOOQD_TOKEN") != "" {
-		return nil
+	tok, err := ensureLocalToken(home)
+	if err != nil {
+		return nil, err
 	}
-	return []string{"QOOQ_WATCHER_QOOQD_TOKEN=" + tok}
+	return append(env, daemonAuthEnv(d, getenv, tok)...), nil
+}
+
+// openWithoutToken reports whether a running daemon answers an authenticated
+// endpoint with no token, i.e. it was started without auth.
+func openWithoutToken(d daemon) bool {
+	path := "/v1/version"
+	if d.name == "qooq-watcher" {
+		path = "/v1/targets"
+	}
+	c := &http.Client{Timeout: 2 * time.Second}
+	resp, err := c.Get(fmt.Sprintf("http://%s%s", net.JoinHostPort(healthHost(d), strconv.Itoa(d.port)), path))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 // startDaemon launches one daemon and waits for it to answer, unless it is
-// already up.
-func startDaemon(home string, d daemon, extraEnv []string) error {
+// already up, which it reports.
+func startDaemon(home string, d daemon, extraEnv []string) (alreadyRunning bool, err error) {
 	if healthy(d) {
 		fmt.Printf("already running  %-14s :%d\n", d.name, d.port)
-		return nil
+		return true, nil
 	}
 	// Holding the port is not the same as being the daemon. Treating any
 	// listener as "already running" would report success and then leave every
 	// later command failing against something that is not qooq at all — so
 	// the health endpoint, not the port, is what counts as running.
 	if listening(d.port) {
-		return fmt.Errorf("something is already listening on :%d but it is not answering %s's health endpoint;\n"+
+		return false, fmt.Errorf("something is already listening on :%d but it is not answering %s's health endpoint;\n"+
 			"stop whatever holds that port, or run %s yourself on another port", d.port, d.name, d.binary)
 	}
 
 	bin, err := findDaemonBinary(d.binary)
 	if err != nil {
-		return err
+		return false, err
+	}
+	launchEnv, err := daemonLaunchEnv(home, d, os.Getenv)
+	if err != nil {
+		return false, err
 	}
 
 	logPath := logFile(home, d)
 	logOut, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", logPath, err)
+		return false, fmt.Errorf("open %s: %w", logPath, err)
 	}
 	defer logOut.Close()
 
@@ -415,14 +449,11 @@ func startDaemon(home string, d daemon, extraEnv []string) error {
 	c.Stderr = logOut
 	c.Env = os.Environ()
 	c.Env = append(c.Env, extraEnv...)
-	if d.env != nil {
-		c.Env = append(c.Env, d.env(home)...)
-	}
-	c.Env = append(c.Env, inheritedTokenEnv(d, os.Getenv)...)
+	c.Env = append(c.Env, launchEnv...)
 	detach(c)
 
 	if err := c.Start(); err != nil {
-		return fmt.Errorf("start %s: %w", d.name, err)
+		return false, fmt.Errorf("start %s: %w", d.name, err)
 	}
 	if err := os.WriteFile(pidFile(home, d), []byte(fmt.Sprint(c.Process.Pid)), 0o644); err != nil {
 		// Not fatal: the daemon is running, and `qooq down` falls back to
@@ -437,7 +468,7 @@ func startDaemon(home string, d daemon, extraEnv []string) error {
 	for i := 0; i < 60; i++ {
 		if healthy(d) {
 			fmt.Printf("started          %-14s :%d\n", d.name, d.port)
-			return nil
+			return false, nil
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -445,7 +476,7 @@ func startDaemon(home string, d daemon, extraEnv []string) error {
 	// Never report a start that did not happen. The log tail is included
 	// because the reason is always in it, and asking someone to go and find
 	// the file is a step that helps nobody.
-	return fmt.Errorf("%s did not become healthy within 30s\n--- last lines of %s ---\n%s",
+	return false, fmt.Errorf("%s did not become healthy within 30s\n--- last lines of %s ---\n%s",
 		d.name, logPath, tailFile(logPath, 15))
 }
 
