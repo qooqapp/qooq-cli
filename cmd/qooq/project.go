@@ -45,7 +45,7 @@ func projectCmd() *cobra.Command {
 	var o projectOpts
 	cmd := &cobra.Command{Use: "project", Short: "Create, deploy and inspect services on qooq Cloud"}
 	pf := cmd.PersistentFlags()
-	pf.StringVar(&o.addr, "addr", "", "qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else "+defaultControlAddr+" for a local development server)")
+	pf.StringVar(&o.addr, "addr", "", "qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else where you last signed in, else "+defaultControlAddr+" for a local development server)")
 	pf.StringVar(&o.account, "account", "", "account slug (default: the account you signed in with)")
 	pf.StringVarP(&o.output, "output", "o", "table", "output format: table|json")
 

@@ -96,7 +96,7 @@ Deploying content that is identical to what is already running does nothing;
 	f := cmd.Flags()
 	f.BoolVar(&cloud, "cloud", false, "deploy to qooq Cloud instead of this machine")
 	f.StringVar(&watcherAddr, "watcher-addr", watcherAddr, "qooq-watcher base URL for a local deploy (default: QOOQ_WATCHER_ADDR env)")
-	f.StringVar(&o.addr, "addr", "", "with --cloud: qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else "+defaultControlAddr+" for a local development server)")
+	f.StringVar(&o.addr, "addr", "", "with --cloud: qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else where you last signed in, else "+defaultControlAddr+" for a local development server)")
 	f.StringVar(&o.account, "account", "", "with --cloud: account slug (default: the account you signed in with)")
 	f.StringVarP(&o.output, "output", "o", "table", "output format: table|json")
 	f.StringVar(&name, "name", "", "service name (default: qooq.yaml's app, else the directory name)")

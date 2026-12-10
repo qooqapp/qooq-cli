@@ -152,3 +152,30 @@ func TestControlKeyCanonicalForm(t *testing.T) {
 		}
 	}
 }
+
+// Having signed in with --control-addr, the next command without one must go
+// there, not back to the development default.
+func TestControlAddrFollowsTheLastSignIn(t *testing.T) {
+	t.Setenv("QOOQ_HOME", t.TempDir())
+	t.Setenv("QOOQ_CONTROL_ADDR", "")
+	if got := controlAddr(""); got != defaultControlAddr {
+		t.Fatalf("no sign-in: got %s", got)
+	}
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := saveLogin("http://127.0.0.1:8080", storedLogin{Token: "a", SignedInAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveLogin("https://cloud.example.com/", storedLogin{Token: "b", SignedInAt: t0.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := controlAddr(""); got != "https://cloud.example.com" {
+		t.Errorf("got %s, want the most recent sign-in", got)
+	}
+	if got := controlAddr("http://other:1"); got != "http://other:1" {
+		t.Errorf("flag must win: got %s", got)
+	}
+	t.Setenv("QOOQ_CONTROL_ADDR", "http://env:2")
+	if got := controlAddr(""); got != "http://env:2" {
+		t.Errorf("env must win over the store: got %s", got)
+	}
+}

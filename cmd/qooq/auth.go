@@ -67,7 +67,7 @@ func authCmd() *cobra.Command {
 			return loginViaBrowser(cmd.Context(), controlAddr(addr), account)
 		},
 	}
-	login.Flags().StringVar(&addr, "control-addr", "", "qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else "+defaultControlAddr+" for a local development server)")
+	login.Flags().StringVar(&addr, "control-addr", "", "qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else where you last signed in, else "+defaultControlAddr+" for a local development server)")
 	login.Flags().StringVar(&account, "account", "", "account to issue the token for (default: your personal account)")
 	login.Flags().BoolVar(&withToken, "with-token", false, "read a token from stdin instead of opening a browser (needs --account)")
 	cmd.AddCommand(login)
@@ -106,7 +106,26 @@ func controlAddr(flag string) string {
 	if e := os.Getenv("QOOQ_CONTROL_ADDR"); e != "" {
 		return strings.TrimRight(e, "/")
 	}
+	// Where you last signed in: having signed in with --control-addr, nobody
+	// expects the next command to go back to the development default.
+	if store, err := loadStore(); err == nil {
+		if a, ok := lastLoginAddr(store); ok {
+			return a
+		}
+	}
 	return defaultControlAddr
+}
+
+// lastLoginAddr is the address of the most recent sign-in in store.
+func lastLoginAddr(store authStore) (string, bool) {
+	var addr string
+	var at time.Time
+	for k, l := range store.Logins {
+		if addr == "" || l.SignedInAt.After(at) || (l.SignedInAt.Equal(at) && k < addr) {
+			addr, at = k, l.SignedInAt
+		}
+	}
+	return strings.TrimRight(addr, "/"), addr != ""
 }
 
 // --- the browser flow ---
