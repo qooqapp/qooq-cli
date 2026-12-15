@@ -242,15 +242,19 @@ non-zero with the reason.`,
 				ctx, stop = signal.NotifyContext(ctx, os.Interrupt)
 				defer stop()
 			}
-			rc, err := c.AppLogs(ctx, acct, p.Namespace, p.Name, tail, follow)
+			if follow {
+				open := func(ctx context.Context, tail int) (io.ReadCloser, error) {
+					return c.AppLogs(ctx, acct, p.Namespace, p.Name, tail, true)
+				}
+				return o.explainLogs(followLogs(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), open, tail))
+			}
+			rc, err := c.AppLogs(ctx, acct, p.Namespace, p.Name, tail, false)
 			if err != nil {
-				return o.explain(err)
+				return o.explainLogs(err)
 			}
 			defer rc.Close()
-			if _, err := io.Copy(cmd.OutOrStdout(), rc); err != nil && ctx.Err() == nil {
-				return err
-			}
-			return nil
+			_, err = io.Copy(cmd.OutOrStdout(), rc)
+			return err
 		},
 	}
 	nsFlag(logs)
