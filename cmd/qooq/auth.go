@@ -42,7 +42,22 @@ import (
 const defaultControlAddr = "http://127.0.0.1:8080"
 
 // cloudAddr is the hosted qooq Cloud, named in help so nobody has to guess it.
-const cloudAddr = "https://qooqapp.com"
+const cloudAddr = "https://console.qooqapp.com"
+
+// oldCloudAddr is where qooq Cloud lived before it moved to its own host. That
+// address now only redirects, so a login stored under it, or the address given
+// in a flag or environment variable, is taken as cloudAddr: nobody has to sign
+// in again because the server moved.
+const oldCloudAddr = "https://qooqapp.com"
+
+// movedAddr returns cloudAddr for any spelling of oldCloudAddr, and addr
+// unchanged otherwise.
+func movedAddr(addr string) string {
+	if k := rawControlKey(addr); k == oldCloudAddr || k == "https://www.qooqapp.com" {
+		return cloudAddr
+	}
+	return addr
+}
 
 // loginTimeout bounds how long the listener waits. Long enough to create an
 // account with a provider on the way through, short enough that an abandoned
@@ -107,10 +122,10 @@ func authCmd() *cobra.Command {
 
 func controlAddr(flag string) string {
 	if flag != "" {
-		return strings.TrimRight(flag, "/")
+		return movedAddr(strings.TrimRight(flag, "/"))
 	}
 	if e := os.Getenv("QOOQ_CONTROL_ADDR"); e != "" {
-		return strings.TrimRight(e, "/")
+		return movedAddr(strings.TrimRight(e, "/"))
 	}
 	// Where you last signed in: having signed in with --control-addr, nobody
 	// expects the next command to go back to the development default.
@@ -376,7 +391,31 @@ func loadStore() (authStore, error) {
 	if store.Logins == nil {
 		store.Logins = map[string]storedLogin{}
 	}
+	if migrateMovedLogins(&store) {
+		// Best effort: if the file cannot be rewritten, the move is simply
+		// applied again on the next read.
+		_ = saveStore(store)
+	}
 	return store, nil
+}
+
+// migrateMovedLogins re-keys a login stored under the old qooq Cloud address
+// to cloudAddr, keeping the token. When both exist, the most recent sign-in
+// wins. It reports whether store changed.
+func migrateMovedLogins(store *authStore) bool {
+	changed := false
+	for k, l := range store.Logins {
+		if movedAddr(k) != cloudAddr || rawControlKey(k) == cloudAddr {
+			continue
+		}
+		delete(store.Logins, k)
+		changed = true
+		if cur, ok := store.Logins[cloudAddr]; ok && cur.SignedInAt.After(l.SignedInAt) {
+			continue
+		}
+		store.Logins[cloudAddr] = l
+	}
+	return changed
 }
 
 func saveStore(store authStore) error {
@@ -551,6 +590,12 @@ func browserPage(title, note string) string {
 // of certain stays apart -- including names under .localhost, which can be two
 // different servers told apart by the Host header.
 func controlKey(addr string) string {
+	return rawControlKey(movedAddr(addr))
+}
+
+// rawControlKey is controlKey without folding the old qooq Cloud address into
+// the new one.
+func rawControlKey(addr string) string {
 	raw := strings.TrimRight(addr, "/")
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
