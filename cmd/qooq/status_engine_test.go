@@ -85,7 +85,7 @@ func TestStatusAdviceIsTheSameAsUp(t *testing.T) {
 
 // A docker that does not answer must not hang `qooq status`.
 func TestStatusEngineCheckTimesOut(t *testing.T) {
-	fakeDocker(t, "exec sleep 10\n")
+	fakeDocker(t, "exec /bin/sleep 10\n")
 	withHostOS(t, "linux")
 	saved := engineProbeTimeout
 	engineProbeTimeout = 300 * time.Millisecond
@@ -215,7 +215,7 @@ func TestStatusAdviceForRemoteAndColimaEngines(t *testing.T) {
 
 // One deadline covers every command the check runs.
 func TestStatusEngineCheckSharesOneDeadline(t *testing.T) {
-	fakeDocker(t, "exec sleep 10\n")
+	fakeDocker(t, "exec /bin/sleep 10\n")
 	withHostOS(t, "linux")
 	saved := engineProbeTimeout
 	engineProbeTimeout = 400 * time.Millisecond
