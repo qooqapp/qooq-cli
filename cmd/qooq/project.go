@@ -45,7 +45,7 @@ func projectCmd() *cobra.Command {
 	var o projectOpts
 	cmd := &cobra.Command{Use: "project", Short: "Create, deploy and inspect services on qooq Cloud"}
 	pf := cmd.PersistentFlags()
-	pf.StringVar(&o.addr, "addr", "", "qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else where you last signed in, else "+defaultControlAddr+" for a local development server)")
+	pf.StringVar(&o.addr, "addr", "", controlAddrHelp)
 	pf.StringVar(&o.account, "account", "", "account slug (default: the account you signed in with)")
 	pf.StringVarP(&o.output, "output", "o", "table", "output format: table|json")
 
@@ -426,7 +426,8 @@ func (o *projectOpts) connect() (*controlclient.Client, string, error) {
 }
 
 func notSignedIn(addr string) error {
-	return fmt.Errorf("not signed in to %s: run `qooq auth login --control-addr %s`", addr, addr)
+	where, command := signInHint(addr)
+	return fmt.Errorf("not signed in to %s: run `%s`", where, command)
 }
 
 // explain turns a 401 into the next step; other errors pass through.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -34,8 +35,28 @@ var version = "dev"
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
+		if hint := unreachableHint(err); hint != "" {
+			fmt.Fprintln(os.Stderr, hint)
+		}
 		os.Exit(1)
 	}
+}
+
+// unreachableHint is the next step for an error that is a daemon not
+// listening at all. Most commands pass the client's error through, and
+// "dial tcp 127.0.0.1:7778: connect: connection refused" is accurate but does
+// not say that the fix is one command.
+func unreachableHint(err error) string {
+	msg := err.Error()
+	if !strings.Contains(msg, "connection refused") || strings.Contains(msg, "qooq up") {
+		return ""
+	}
+	// Only for this machine's daemons: a remote server refusing is not
+	// something `qooq up` here fixes.
+	if !strings.Contains(msg, "127.0.0.1:") && !strings.Contains(msg, "localhost:") && !strings.Contains(msg, "[::1]:") {
+		return ""
+	}
+	return "  nothing is listening there — start qooq with `qooq up` (`qooq status` shows what is running)"
 }
 
 func newRootCmd() *cobra.Command {

@@ -44,6 +44,21 @@ const defaultControlAddr = "http://127.0.0.1:8080"
 // cloudAddr is the hosted qooq Cloud, named in help so nobody has to guess it.
 const cloudAddr = "https://console.qooqapp.com"
 
+// controlAddrHelp describes the --control-addr/--addr flags. It names qooq
+// Cloud first: the development default is still the default, but a newcomer
+// reading help should not take a localhost address for the place to sign in.
+const controlAddrHelp = "qooq Cloud address, normally " + cloudAddr + " (default: $QOOQ_CONTROL_ADDR, else where you last signed in, else a local development server at " + defaultControlAddr + ")"
+
+// signInHint is the sign-in command to suggest for addr. Nobody who has never
+// signed in means the development default: the hint then names qooq Cloud,
+// where a newcomer actually wants to go.
+func signInHint(addr string) (where, command string) {
+	if addr == defaultControlAddr {
+		return "qooq Cloud", "qooq auth login --control-addr " + cloudAddr
+	}
+	return addr, "qooq auth login --control-addr " + addr
+}
+
 // oldCloudAddr is where qooq Cloud lived before it moved to its own host. That
 // address now only redirects, so a login stored under it, or the address given
 // in a flag or environment variable, is taken as cloudAddr: nobody has to sign
@@ -88,7 +103,7 @@ func authCmd() *cobra.Command {
 			return loginViaBrowser(cmd.Context(), controlAddr(addr), account)
 		},
 	}
-	login.Flags().StringVar(&addr, "control-addr", "", "qooq Cloud address (default: $QOOQ_CONTROL_ADDR, else where you last signed in, else "+defaultControlAddr+" for a local development server)")
+	login.Flags().StringVar(&addr, "control-addr", "", controlAddrHelp)
 	login.Flags().StringVar(&account, "account", "", "account to issue the token for (default: your personal account)")
 	login.Flags().BoolVar(&withToken, "with-token", false, "read a token from stdin instead of opening a browser (needs --account)")
 	cmd.AddCommand(login)
@@ -278,8 +293,9 @@ func authStatus(ctx context.Context, addr string) error {
 		return err
 	}
 	if !ok {
-		fmt.Printf("not signed in to %s\n", addr)
-		fmt.Println("run: qooq auth login")
+		where, command := signInHint(addr)
+		fmt.Printf("not signed in to %s\n", where)
+		fmt.Println("run: " + command)
 		return nil
 	}
 

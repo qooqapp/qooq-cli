@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -166,6 +167,11 @@ func waitLocal(cmd *cobra.Command, wc *watcherclient.Client, tn string, baseGen 
 			if ctx.Err() != nil {
 				break
 			}
+			if watcherclient.StatusCode(err) == 0 && isConnectionLost(err) {
+				// It answered the upload a moment ago, so "qooq is not
+				// running, start it" would be wrong: it stopped mid-deploy.
+				return fmt.Errorf("qooq-watcher stopped answering during the deploy (it took the upload, then went away), which usually means it crashed: see %s, and check free disk space; then start it again with `qooq up`", watcherLogPath())
+			}
 			return explainLocal(err)
 		}
 		done := localBuildDone(baseGen, baseAt, cur)
@@ -221,13 +227,110 @@ func finishLocal(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.
 		return fmt.Errorf("needs input: qooq.yaml declares values that have no answer yet (%s). Supply them with `qooq watch set-input %s %s=<value>`; that redeploys",
 			strings.Join(t.MissingInputs, ", "), t.Name, t.MissingInputs[0])
 	default:
+		if crashed, _ := newVersionCrashed(t); crashed {
+			return finishCrashedNewVersion(cmd, wc, t)
+		}
 		msg, _, _ := strings.Cut(orDash(t.LastBuildError), "\n")
 		fmt.Fprintln(errw, "deploy "+t.LastBuildStatus+": "+msg)
+		if engineUnreachable(t.LastBuildError) {
+			// "Is the docker daemon running?" is docker's question; the answer
+			// — and what to type — depends on the machine, and `qooq up`
+			// already knows how to say it.
+			cli := containerCLI()
+			if cli == "" {
+				cli = "docker"
+			}
+			return engineDownError(cli, hostOS, t.LastBuildError)
+		}
 		if text, err := wc.BuildLog(cmd.Context(), t.Name); err == nil && strings.TrimSpace(text) != "" {
 			fmt.Fprintf(errw, "--- last lines of the build output ---\n%s\n", tailLines(text, 30))
+			return fmt.Errorf("deploy of %s %s — full build output: `qooq watch build-log %s`", t.Name, t.LastBuildStatus, t.Name)
 		}
-		return fmt.Errorf("deploy of %s %s — full build output: `qooq watch build-log %s`", t.Name, t.LastBuildStatus, t.Name)
+		// No build output to point at: it failed before building (the
+		// manifest, a missing value) or the build never started. Sending the
+		// person to `build-log` here got "has not been built yet" back.
+		return fmt.Errorf("deploy of %s %s — details: `qooq watch get %s`%s", t.Name, t.LastBuildStatus, t.Name, daemonLogsHint())
 	}
+}
+
+// crashLogMarker is what the watcher puts between its one-line reason and the
+// output it captured from the crashed new version (newversion.go crashLogTail),
+// before rolling back replaces that container.
+const crashLogMarker = "\n--- last output of the new version ---\n"
+
+// newVersionCrashed reports a deploy whose build succeeded but whose new
+// version did not start. The watcher has no structured field for it (the
+// failed status and LastBuildError are all it records), so this reads the
+// sentence verifyOrRollBackPlan writes. previousServing says that sentence's
+// "the previous version (...) was put back and is running" variant, in which
+// the running app and its URLs are the old version's.
+func newVersionCrashed(t *watcherclient.TargetResponse) (crashed, previousServing bool) {
+	msg, _, _ := strings.Cut(t.LastBuildError, crashLogMarker)
+	if !strings.HasPrefix(msg, "the new version (") || !strings.Contains(msg, " did not start: ") {
+		return false, false
+	}
+	return true, strings.Contains(msg, "was put back and is running")
+}
+
+// finishCrashedNewVersion reports a new version that built fine and then
+// crashed on start. The build log is not shown: it is of a build that worked.
+func finishCrashedNewVersion(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.TargetResponse) error {
+	errw := cmd.ErrOrStderr()
+	_, previousServing := newVersionCrashed(t)
+	msg, logs, _ := strings.Cut(t.LastBuildError, crashLogMarker)
+	if previousServing {
+		fmt.Fprintln(errw, "deploy failed: built fine, but the new version crashed on start; the previous version is still serving")
+	} else {
+		fmt.Fprintln(errw, "deploy failed: built fine, but the new version crashed on start")
+	}
+	fmt.Fprintln(errw, msg)
+	logs = strings.TrimSpace(logs)
+	if logs == "" && !previousServing {
+		// Nothing was rolled back, so the running container is the crashed one.
+		if rc, err := wc.AppLogs(cmd.Context(), t.Name, 30, false); err == nil {
+			b, _ := io.ReadAll(io.LimitReader(rc, 64<<10))
+			_ = rc.Close()
+			logs = strings.TrimSpace(string(b))
+		}
+	}
+	if logs != "" {
+		fmt.Fprintf(errw, "--- last lines of the new version's output ---\n%s\n", tailLines(logs, 30))
+	}
+	return fmt.Errorf("deploy of %s failed: the new version crashed on start — its output: `qooq watch get %s` (watch logs shows the previous version, which is the one running)", t.Name, t.Name)
+}
+
+// engineUnreachable reports a deploy that failed because qooqd could not reach
+// the container engine (stopped, or not allowed to use its socket).
+func engineUnreachable(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "container runtime is not available") ||
+		strings.Contains(m, "cannot connect to the docker daemon") ||
+		strings.Contains(m, "permission denied while trying to connect to the docker")
+}
+
+// isConnectionLost reports a request that reached no watcher at all.
+func isConnectionLost(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "connection refused") || strings.Contains(msg, "connection reset") || strings.Contains(msg, "EOF")
+}
+
+// watcherLogPath is where `qooq up` has the watcher write its log.
+func watcherLogPath() string {
+	home, err := qooqHome()
+	if err != nil {
+		return "the qooq-watcher log"
+	}
+	return filepath.Join(home, "qooq-watcher.log")
+}
+
+// daemonLogsHint names where the local daemons write their logs, for the
+// failures whose reason is only there.
+func daemonLogsHint() string {
+	home, err := qooqHome()
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf(", and the daemon logs in %s", filepath.Join(home, "*.log"))
 }
 
 // printLocal writes the deploy's result to stdout. The url: line is left out
@@ -241,11 +344,22 @@ func printLocal(w io.Writer, output string, t *watcherclient.TargetResponse) err
 	}
 	fmt.Fprintf(w, "name:     %s\n", t.ComponentName)
 	fmt.Fprintf(w, "status:   %s\n", orDash(t.LastBuildStatus))
+	// A new version that crashed was rolled back: what runs (and its URL) is
+	// the previous version, which is not what this deploy produced.
+	_, previous := newVersionCrashed(t)
 	if t.ComponentPhase != "" {
-		fmt.Fprintf(w, "running:  %s\n", t.ComponentPhase)
+		fmt.Fprintf(w, "running:  %s%s\n", t.ComponentPhase, map[bool]string{true: " (previous version)"}[previous])
 	}
-	if len(t.Endpoints) > 0 && !isTerminal(w) {
-		fmt.Fprintf(w, "url:      %s\n", strings.Join(t.Endpoints, ", "))
+	// An address for an app that is not running answers nothing; printed
+	// next to a failure it reads as "it worked anyway". A failed build of a
+	// redeploy keeps the previous version running, and its URL is still real.
+	serving := t.ComponentPhase == "" || t.ComponentPhase == "Running"
+	if len(t.Endpoints) > 0 && serving && !isTerminal(w) {
+		label := "url:      "
+		if previous {
+			label = "url:      (previous version) "
+		}
+		fmt.Fprintf(w, "%s%s\n", label, strings.Join(t.Endpoints, ", "))
 	}
 	return nil
 }

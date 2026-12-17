@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -343,13 +345,12 @@ func checkDocker() (string, error) {
 	}
 	// Asked, not guessed from a socket file existing. The two report their
 	// version under different template keys.
-	format, hint := "{{.ServerVersion}}", "start Docker Desktop or OrbStack"
+	format := "{{.ServerVersion}}"
 	if cli == "podman" {
-		format, hint = "{{.Version.Version}}", "on a Mac, start its machine (podman machine start)"
+		format = "{{.Version.Version}}"
 	}
 	if out, err := engineCmd("info", "--format", format).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("%s is installed but not responding — %s and try again\n  %s said: %s",
-			cli, hint, cli, strings.TrimSpace(firstLine(string(out))))
+		return "", engineDownError(cli, hostOS, string(out))
 	}
 
 	// An explicit DOCKER_HOST is the operator's decision and is inherited by
@@ -367,11 +368,51 @@ func checkDocker() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
+// hostOS is runtime.GOOS, a variable so tests can ask for another OS's advice.
+var hostOS = runtime.GOOS
+
+// engineDownError says why the container engine did not answer and what to do,
+// for the machine this runs on.
+//
+// "Start Docker Desktop or OrbStack" is the answer on a Mac and the wrong one
+// on Linux, where the two usual causes are a stopped service and a user not
+// yet allowed to use the socket — the second being what every fresh Docker
+// Engine install hits first.
+func engineDownError(cli, goos, output string) error {
+	said := strings.TrimSpace(firstLine(output))
+	var advice string
+	switch {
+	case cli == "podman":
+		advice = cli + " is installed but not responding — on a Mac, start its machine (podman machine start) and try again"
+	case goos == "linux" && strings.Contains(strings.ToLower(output), "permission denied"):
+		// Not "or use sudo": qooq run as root keeps its state and token in
+		// /root/.qooq, and every later command run as you then gets 401.
+		advice = "docker is running, but your user is not allowed to use it yet. Add yourself to the docker group:\n" +
+			"    sudo usermod -aG docker $USER\n" +
+			"  then log out and back in (or run `newgrp docker` in this terminal), and run qooq up again"
+	case goos == "linux":
+		advice = "docker is installed but not running — start it with:\n" +
+			"    sudo systemctl start docker\n" +
+			"  (and `sudo systemctl enable docker` to start it at boot), then try again"
+	default:
+		advice = cli + " is installed but not responding — start Docker Desktop or OrbStack and try again"
 	}
-	return s
+	if said == "" {
+		return errors.New(advice)
+	}
+	return fmt.Errorf("%s\n  %s said: %s", advice, cli, said)
+}
+
+// firstLine is the first line of s that has something on it. docker info
+// prints an empty line before its error, so the plain first line was blank and
+// the message ended in "docker said: " with nothing after it.
+func firstLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if strings.TrimSpace(l) != "" {
+			return l
+		}
+	}
+	return ""
 }
 
 // daemonLaunchEnv is what a daemon gets on top of what it inherits: its own

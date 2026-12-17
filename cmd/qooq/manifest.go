@@ -53,8 +53,25 @@ func manifestValidateCmd() *cobra.Command {
 				return fmt.Errorf("%s: %w", name, err)
 			}
 
+			// A manifest with no build: section builds the way detection
+			// decides, as the watcher will. Asked here too, so a project with
+			// nothing to build fails now instead of after an upload.
+			var detected string
+			if path != "-" {
+				d, err := manifest.CompleteBuild(m, filepath.Dir(path), "", "", false)
+				if err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+				if d != nil {
+					detected = d.Kind
+				}
+			}
+
 			fmt.Printf("%s: ok\n", name)
 			describeManifest(m)
+			if detected != "" {
+				fmt.Printf("  %-12s %s (no build: section, so the build above is what detection chose)\n", "detected:", detected)
+			}
 			warnBusyPorts(cmd, m)
 			return nil
 		},

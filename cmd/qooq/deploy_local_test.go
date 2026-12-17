@@ -33,6 +33,10 @@ type fakeUploadWatcher struct {
 	// staleReads is how many reads after an upload still describe the
 	// previous build, the way the target does until the sweep picks it up.
 	staleReads int
+	// failWith makes the build fail with this LastBuildError; buildLog is
+	// what GET .../build-log answers (404 when empty).
+	failWith string
+	buildLog string
 }
 
 func (f *fakeUploadWatcher) handler(t *testing.T) http.Handler {
@@ -55,6 +59,13 @@ func (f *fakeUploadWatcher) handler(t *testing.T) http.Handler {
 			f.target = &watcherclient.TargetResponse{Name: req.Name, DeployMode: req.DeployMode, ComponentName: req.ComponentName, Namespace: ns, LastBuildStatus: "never"}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(f.target)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/build-log"):
+			if f.buildLog == "" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"no build log: this target has not been built yet"}`))
+				return
+			}
+			_, _ = w.Write([]byte(f.buildLog))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/targets/"):
 			if f.target == nil || r.URL.Path != "/v1/targets/"+f.target.Name {
 				w.WriteHeader(http.StatusNotFound)
@@ -63,6 +74,13 @@ func (f *fakeUploadWatcher) handler(t *testing.T) http.Handler {
 			}
 			if f.buildDone && f.staleReads > 0 {
 				f.staleReads--
+				_ = json.NewEncoder(w).Encode(f.target)
+				return
+			}
+			if f.buildDone && f.failWith != "" {
+				f.target.LastBuildStatus = "failed"
+				f.target.BuildGeneration = 1
+				f.target.LastBuildError = f.failWith
 				_ = json.NewEncoder(w).Encode(f.target)
 				return
 			}
@@ -277,5 +295,145 @@ func TestLocalDeployDoesNotShowThePreviousBuildsStatus(t *testing.T) {
 	}
 	if len(statuses) != 2 || statuses[0] != "queued" || statuses[1] != "success" {
 		t.Fatalf("statuses %v, want [queued success]\n%s", statuses, errs)
+	}
+}
+
+// A failure with build output points at build-log; one without (it failed
+// before building) must not, because build-log then answers "has not been
+// built yet" — the dead end a newcomer hit.
+func TestLocalDeployFailurePointsWhereTheReasonIs(t *testing.T) {
+	for _, tc := range []struct {
+		name, log, want, notWant string
+	}{
+		{"with build output", "Step 1/2 : FROM node\nThe command returned a non-zero code: 1\n", "qooq watch build-log site", "watch get"},
+		{"without build output", "", "qooq watch get site", "build-log"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("QOOQ_HOME", "/qooq-home")
+			f := &fakeUploadWatcher{failWith: "qooq.yaml: no build: section, and this project has no Dockerfile", buildLog: tc.log}
+			srv := httptest.NewServer(f.handler(t))
+			defer srv.Close()
+			dir := t.TempDir()
+			writeFiles(t, dir, map[string]string{"notes.txt": "x"})
+			_, errs, err := runLocalDeployCmd(t, srv.URL, dir, "--name", "site", "--timeout", "2s")
+			if err == nil {
+				t.Fatal("a failed deploy must return an error")
+			}
+			if !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), tc.notWant) {
+				t.Errorf("err = %v, want %q and not %q", err, tc.want, tc.notWant)
+			}
+			if !strings.Contains(errs, "no build: section") {
+				t.Errorf("the reason itself was not printed: %s", errs)
+			}
+		})
+	}
+}
+
+// A new version that built but crashed on start is rolled back by the watcher.
+// The CLI must say so, show the app's output rather than the build log, and
+// not present the old version's URL as this deploy's result.
+func TestLocalDeployNewVersionCrashedOnStart(t *testing.T) {
+	t.Setenv("QOOQ_HOME", "/qooq-home")
+	f := &fakeUploadWatcher{
+		failWith: "the new version (abc1234) did not start: exited with code 1; the previous version (9f8e7d6) was put back and is running" +
+			crashLogMarker + "listening on :8080\nError: missing API_KEY",
+		buildLog: "Step 1/2 : FROM node\nSuccessfully built\n",
+	}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"notes.txt": "x"})
+	out, errs, err := runLocalDeployCmd(t, srv.URL, dir, "--name", "site", "--timeout", "2s")
+	if err == nil {
+		t.Fatal("a crashed new version must return an error")
+	}
+	if !strings.Contains(errs, "built fine, but the new version crashed on start; the previous version is still serving") {
+		t.Errorf("first line missing: %s", errs)
+	}
+	if !strings.Contains(errs, "Error: missing API_KEY") {
+		t.Errorf("the app's own output was not printed: %s", errs)
+	}
+	if strings.Contains(errs, "Successfully built") || strings.Contains(err.Error(), "build-log") {
+		t.Errorf("build log shown for a build that worked: %s / %v", errs, err)
+	}
+	// watch logs would show the rolled-back previous version, not the crash.
+	if !strings.Contains(err.Error(), "qooq watch get site") {
+		t.Errorf("err = %v, want a pointer to `qooq watch get site`", err)
+	}
+	if strings.Contains(out, "\nurl:      http") {
+		t.Errorf("previous version's URL shown unlabelled: %s", out)
+	}
+}
+
+func TestNewVersionCrashedIgnoresOtherFailures(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"qooq.yaml: no build: section": false,
+		"the new version (abc) did not start: x; there is no earlier version to go back to": true,
+	} {
+		if got, _ := newVersionCrashed(&watcherclient.TargetResponse{LastBuildError: msg}); got != want {
+			t.Errorf("%q: got %v, want %v", msg, got, want)
+		}
+	}
+}
+
+// A watcher that dies mid-deploy (it took the upload, then stopped answering)
+// is reported as that, with its log, not as "qooq is not running, run qooq up".
+func TestLocalDeploySaysTheWatcherStoppedWhenItDiesMidDeploy(t *testing.T) {
+	t.Setenv("QOOQ_HOME", "/qooq-home")
+	f := &fakeUploadWatcher{}
+	inner := f.handler(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		dead := f.buildDone
+		f.mu.Unlock()
+		if dead && r.Method == http.MethodGet {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"index.html": "x"})
+
+	_, _, err := runLocalDeployCmd(t, srv.URL, dir, "--name", "site", "--timeout", "2s")
+	if err == nil || !strings.Contains(err.Error(), "stopped answering during the deploy") || !strings.Contains(err.Error(), "qooq-watcher.log") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "is not running on this machine") {
+		t.Errorf("a watcher that just took the upload was running: %v", err)
+	}
+}
+
+func TestPrintLocalLeavesOutTheURLOfAnAppThatIsNotRunning(t *testing.T) {
+	var b bytes.Buffer
+	_ = printLocal(&b, "", &watcherclient.TargetResponse{ComponentName: "site", LastBuildStatus: "failed", ComponentPhase: "Failed", Endpoints: []string{"http://site.localhost"}})
+	if strings.Contains(b.String(), "url:") {
+		t.Errorf("a failed app's URL was printed:\n%s", b.String())
+	}
+	b.Reset()
+	_ = printLocal(&b, "", &watcherclient.TargetResponse{ComponentName: "site", LastBuildStatus: "failed", ComponentPhase: "Running", Endpoints: []string{"http://site.localhost"}})
+	if !strings.Contains(b.String(), "url:") {
+		t.Errorf("the previous version still serves; its URL should be shown:\n%s", b.String())
+	}
+}
+
+// A deploy that failed because Docker is down gives the same machine-aware
+// advice as `qooq up`, not just docker's "Is the docker daemon running?".
+func TestLocalDeployWithDockerDownSaysHowToStartIt(t *testing.T) {
+	saved := hostOS
+	hostOS = "linux"
+	t.Cleanup(func() { hostOS = saved })
+	f := &fakeUploadWatcher{failWith: "build failed: the container runtime is not available: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"index.html": "x"})
+	_, _, err := runLocalDeployCmd(t, srv.URL, dir, "--name", "site", "--timeout", "2s")
+	if err == nil || !strings.Contains(err.Error(), "sudo systemctl start docker") {
+		t.Fatalf("err = %v, want the Linux advice", err)
 	}
 }

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -18,4 +20,19 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+func TestUnreachableHintOnlyForLocalDaemons(t *testing.T) {
+	local := errors.New(`GET /v1/targets: Get "http://127.0.0.1:7778/v1/targets": dial tcp 127.0.0.1:7778: connect: connection refused`)
+	if h := unreachableHint(local); !strings.Contains(h, "qooq up") {
+		t.Errorf("hint = %q, want it to name qooq up", h)
+	}
+	remote := errors.New(`dial tcp 203.0.113.9:443: connect: connection refused`)
+	if h := unreachableHint(remote); h != "" {
+		t.Errorf("a remote server refusing is not fixed by qooq up: %q", h)
+	}
+	already := errors.New("qooq is not running on this machine (nothing answered at http://127.0.0.1:7778, connection refused): start it with `qooq up`")
+	if h := unreachableHint(already); h != "" {
+		t.Errorf("the message already says it: %q", h)
+	}
 }

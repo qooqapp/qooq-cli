@@ -250,6 +250,12 @@ Changes take effect the next time qooq starts: qooq down && qooq up.`,
 				return err
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "saved; takes effect the next time qooq starts (qooq down && qooq up)\n")
+			if args[0] == "access" {
+				// A published port is fixed when the container is created, so
+				// apps already running keep the old binding until they are
+				// deployed again.
+				fmt.Fprintf(cmd.ErrOrStderr(), "apps already running keep their current address until they are deployed again (qooq deploy . in each project, or qooq watch trigger <name> --force)\n")
+			}
 			return nil
 		},
 	}
