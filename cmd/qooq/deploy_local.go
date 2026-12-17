@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,9 +36,14 @@ func localTargetName(name, ns string) string {
 }
 
 func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait bool, timeout time.Duration, output string) error {
-	errw := cmd.ErrOrStderr()
 	if output != "table" && output != "json" {
 		return fmt.Errorf("--output must be table or json, got %q", output)
+	}
+	mode, warning := deployOutputMode(cmd)
+	ui := newDeployUI(cmd.ErrOrStderr(), mode)
+	if warning != "" && ui.tty {
+		// Only on a terminal: piped output stays exactly what it was.
+		ui.warning(warning)
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -53,6 +59,7 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 	ns = client.NormalizeNamespace(ns)
 	tn := localTargetName(name, ns)
 	wc := newWatcherClient()
+	ui.header(tn)
 
 	t, err := wc.GetTarget(cmd.Context(), tn)
 	switch {
@@ -75,8 +82,8 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		return err
 	}
 	if len(set.EnvSkipped) > 0 {
-		fmt.Fprintf(errw, "not uploading %d env file(s): %s — store them with `qooq secret import` and reference ${secret.NAME} in qooq.yaml (or declare inputs: and use `qooq watch set-input %s`)\n",
-			len(set.EnvSkipped), strings.Join(set.EnvSkipped, ", "), tn)
+		ui.envSkipped(fmt.Sprintf("not uploading %d env file(s): %s — store them with `qooq secret import` and reference ${secret.NAME} in qooq.yaml (or declare inputs: and use `qooq watch set-input %s`)",
+			len(set.EnvSkipped), strings.Join(set.EnvSkipped, ", "), tn))
 	}
 	if len(set.Files) == 0 {
 		return errors.New("nothing to upload: the directory has no files once .gitignore, .qooqignore and the .env rule are applied")
@@ -89,7 +96,7 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		return err
 	}
 	defer os.Remove(pk.Path)
-	fmt.Fprintf(errw, "packed %d files, %s\n", pk.Count, humanSize(pk.Compressed))
+	ui.packed(pk.Count, humanSize(pk.Compressed))
 	if pk.Compressed > uploadLimit {
 		return errors.New(pk.tooLargeMessage())
 	}
@@ -114,7 +121,7 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		if t, err = wc.CreateTarget(cmd.Context(), req); err != nil {
 			return explainLocal(err)
 		}
-		fmt.Fprintf(errw, "created %s\n", tn)
+		ui.created(tn)
 	}
 
 	f, err := os.Open(pk.Path)
@@ -122,10 +129,7 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		return err
 	}
 	defer f.Close()
-	// Named in full because "uploading" alone does not say where: the same
-	// command also deploys to qooq Cloud, and a reader who expected one of
-	// the two has no other way to see which it reached.
-	fmt.Fprintf(errw, "uploading to %s on this machine (qooq-watcher at %s) ...\n", tn, watcherAddr)
+	ui.uploading(tn)
 	res, err := wc.UploadSource(cmd.Context(), tn, f, force)
 	if err != nil {
 		return explainLocal(err)
@@ -136,30 +140,38 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		if err != nil {
 			return explainLocal(err)
 		}
-		fmt.Fprintln(errw, unchangedNote(res.Revision, cur.LastCommit, cur.LastBuildError, cur.LastBuildAt))
-		if len(cur.Endpoints) > 0 {
-			fmt.Fprintln(errw, "running at: "+strings.Join(cur.Endpoints, ", "))
-		}
-		return printLocal(cmd.OutOrStdout(), output, cur)
+		ui.unchanged(unchangedNote(res.Revision, cur.LastCommit, cur.LastBuildError, cur.LastBuildAt), cur.Endpoints)
+		return ui.result(cmd.OutOrStdout(), output, cur)
 	}
-	fmt.Fprintf(errw, "uploaded revision %s\n", shortCommit(res.Revision))
+	ui.uploaded(shortCommit(res.Revision))
 	if noWait {
 		if output == "json" {
 			return writeJSON(cmd.OutOrStdout(), res)
 		}
 		return nil
 	}
-	return waitLocal(cmd, wc, tn, res.BuildGeneration, t.LastBuildAt, timeout, output)
+	return waitLocal(cmd, wc, tn, res.BuildGeneration, t.LastBuildAt, timeout, output, ui, dir)
 }
 
 // waitLocal polls until a build newer than the upload's baseline finishes,
 // then reports. Same rule as the cloud path (newBuildDone): a status alone
 // proves nothing, because until the sweep picks the upload up the target
 // still describes the previous build in every field.
-func waitLocal(cmd *cobra.Command, wc *watcherclient.Client, tn string, baseGen uint64, baseAt *time.Time, timeout time.Duration, output string) error {
-	ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
+func waitLocal(cmd *cobra.Command, wc *watcherclient.Client, tn string, baseGen uint64, baseAt *time.Time, timeout time.Duration, output string, ui *deployUI, dir string) error {
+	parent := cmd.Context()
+	if ui.tty {
+		// Ctrl-C during the wait ends it through the defer below, so the
+		// spinner line is cleared instead of left half-drawn. Piped, the
+		// default (die on the signal) is kept, as it always was.
+		var stop context.CancelFunc
+		parent, stop = signal.NotifyContext(parent, os.Interrupt)
+		defer stop()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	errw := cmd.ErrOrStderr()
+	// Whatever ends the wait, the spinner line goes before anything else is
+	// printed (main prints the returned error after this).
+	defer ui.stopSpinner()
 	last := ""
 	for {
 		cur, err := wc.GetTarget(ctx, tn)
@@ -177,10 +189,11 @@ func waitLocal(cmd *cobra.Command, wc *watcherclient.Client, tn string, baseGen 
 		done := localBuildDone(baseGen, baseAt, cur)
 		if s := shownStatus(cur.LastBuildStatus, cur.BuildGeneration, baseGen, done); s != last {
 			last = s
-			fmt.Fprintf(errw, "status: %s\n", last)
+			ui.status(last)
 		}
 		if done {
-			return finishLocal(cmd, wc, cur, output)
+			ui.dir = dir
+			return finishLocal(cmd, wc, cur, output, ui)
 		}
 		select {
 		case <-ctx.Done():
@@ -188,6 +201,9 @@ func waitLocal(cmd *cobra.Command, wc *watcherclient.Client, tn string, baseGen 
 			continue
 		}
 		break
+	}
+	if ui.tty && parent.Err() != nil && cmd.Context().Err() == nil {
+		return errInterrupted
 	}
 	return fmt.Errorf("timed out after %s waiting for %s: no finished new build observed (last seen status %q) — see `qooq watch get %s`", timeout, tn, last, tn)
 }
@@ -203,35 +219,54 @@ func localBuildDone(baseGen uint64, baseAt *time.Time, cur *watcherclient.Target
 	return cur.LastBuildAt != nil && (baseAt == nil || cur.LastBuildAt.After(*baseAt))
 }
 
-func finishLocal(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.TargetResponse, output string) error {
-	out, errw := cmd.OutOrStdout(), cmd.ErrOrStderr()
-	_ = printLocal(out, output, t)
+func finishLocal(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.TargetResponse, output string, ui *deployUI) error {
+	if ui == nil {
+		ui = newDeployUI(cmd.ErrOrStderr(), outputSimple)
+	}
+	notRunning := t.ComponentPhase == "Failed" || t.ComponentPhase == "Exited"
+	switch {
+	case t.LastBuildStatus == statusSuccess && notRunning:
+		ui.builtNotRunning(t.ComponentPhase)
+	case t.LastBuildStatus == statusSuccess:
+		ui.builtOK(t.ComponentName)
+	}
+	_ = ui.result(cmd.OutOrStdout(), output, t)
 	switch t.LastBuildStatus {
 	case statusSuccess:
 		if len(t.Endpoints) == 0 {
-			fmt.Fprintln(errw, "deployed: no URL (the app publishes no port)")
+			ui.deployed("deployed: no URL (the app publishes no port)", t.Name, false)
 		} else {
-			fmt.Fprintln(errw, "deployed: "+strings.Join(t.Endpoints, ", "))
+			ui.deployed("deployed: "+strings.Join(t.Endpoints, ", "), t.Name, true)
 		}
-		if t.ComponentPhase == "Failed" || t.ComponentPhase == "Exited" {
+		if text, err := wc.BuildLog(cmd.Context(), t.Name); err == nil {
+			ui.buildWarnings(text)
+		}
+		if notRunning {
 			return fmt.Errorf("the build succeeded but the app is %s%s — its output: `qooq watch logs %s`", t.ComponentPhase, suffix(": ", t.ComponentError), t.Name)
 		}
 		return nil
 	case statusNeedsInput:
 		if len(t.MissingInputs) == 0 {
+			ui.waiting("waiting for another component")
 			// Not a missing value: it waits for another component to be
 			// deployed. The watcher's message names which; telling the user
 			// to set an input here sends them after a value nobody asked for.
 			return fmt.Errorf("waiting: %s. It deploys on its own once that is up", orDash(t.LastBuildError))
 		}
+		ui.waiting("needs input")
 		return fmt.Errorf("needs input: qooq.yaml declares values that have no answer yet (%s). Supply them with `qooq watch set-input %s %s=<value>`; that redeploys",
 			strings.Join(t.MissingInputs, ", "), t.Name, t.MissingInputs[0])
 	default:
 		if crashed, _ := newVersionCrashed(t); crashed {
-			return finishCrashedNewVersion(cmd, wc, t)
+			return finishCrashedNewVersion(cmd, wc, t, ui)
+		}
+		if t.LastBuildStatus == statusFailed {
+			ui.failedRow("build failed", "Build", "failed after "+ui.buildTime())
+		} else {
+			ui.failedRow("deploy "+t.LastBuildStatus, "Deploy", t.LastBuildStatus+" after "+ui.buildTime())
 		}
 		msg, _, _ := strings.Cut(orDash(t.LastBuildError), "\n")
-		fmt.Fprintln(errw, "deploy "+t.LastBuildStatus+": "+msg)
+		ui.failure("deploy " + t.LastBuildStatus + ": " + msg)
 		if engineUnreachable(t.LastBuildError) {
 			// "Is the docker daemon running?" is docker's question; the answer
 			// — and what to type — depends on the machine, and `qooq up`
@@ -243,7 +278,8 @@ func finishLocal(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.
 			return engineDownError(cli, hostOS, t.LastBuildError)
 		}
 		if text, err := wc.BuildLog(cmd.Context(), t.Name); err == nil && strings.TrimSpace(text) != "" {
-			fmt.Fprintf(errw, "--- last lines of the build output ---\n%s\n", tailLines(text, 30))
+			ui.buildWarnings(text)
+			ui.tail("--- last lines of the build output ---", tailLines(text, 30))
 			return fmt.Errorf("deploy of %s %s — full build output: `qooq watch build-log %s`", t.Name, t.LastBuildStatus, t.Name)
 		}
 		// No build output to point at: it failed before building (the
@@ -251,6 +287,36 @@ func finishLocal(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.
 		// person to `build-log` here got "has not been built yet" back.
 		return fmt.Errorf("deploy of %s %s — details: `qooq watch get %s`%s", t.Name, t.LastBuildStatus, t.Name, daemonLogsHint())
 	}
+}
+
+// buildWarningPrefix starts a line qooqd puts at the top of a build's output
+// for the person deploying (the low-disk warning). The build log keeps only
+// its tail for display, so these lines are picked out and shown on their own.
+const buildWarningPrefix = "qooq: warning: "
+
+func printBuildWarnings(w io.Writer, buildLog string) {
+	for _, l := range buildWarnings(buildLog) {
+		fmt.Fprintln(w, "warning: "+l)
+	}
+}
+
+func (u *deployUI) buildWarnings(buildLog string) {
+	for _, l := range buildWarnings(buildLog) {
+		u.warning(l)
+	}
+}
+
+func buildWarnings(buildLog string) []string {
+	// Only the leading lines: the builder's own output below is the
+	// project's, and a line of it that happens to look like this is not ours.
+	var ws []string
+	for _, l := range strings.Split(buildLog, "\n") {
+		if !strings.HasPrefix(l, buildWarningPrefix) {
+			break
+		}
+		ws = append(ws, strings.TrimPrefix(l, buildWarningPrefix))
+	}
+	return ws
 }
 
 // crashLogMarker is what the watcher puts between its one-line reason and the
@@ -274,16 +340,20 @@ func newVersionCrashed(t *watcherclient.TargetResponse) (crashed, previousServin
 
 // finishCrashedNewVersion reports a new version that built fine and then
 // crashed on start. The build log is not shown: it is of a build that worked.
-func finishCrashedNewVersion(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.TargetResponse) error {
-	errw := cmd.ErrOrStderr()
+func finishCrashedNewVersion(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.TargetResponse, ui *deployUI) error {
 	_, previousServing := newVersionCrashed(t)
 	msg, logs, _ := strings.Cut(t.LastBuildError, crashLogMarker)
-	if previousServing {
-		fmt.Fprintln(errw, "deploy failed: built fine, but the new version crashed on start; the previous version is still serving")
-	} else {
-		fmt.Fprintln(errw, "deploy failed: built fine, but the new version crashed on start")
+	if ui.tty && ui.detailed {
+		ui.stopSpinner()
+		ui.step("ok", "", "", "Built", ui.buildTime())
 	}
-	fmt.Fprintln(errw, msg)
+	ui.failedRow("built, but the new version crashed on start", "Started", "crashed on start")
+	if previousServing {
+		ui.failure("deploy failed: built fine, but the new version crashed on start; the previous version is still serving")
+	} else {
+		ui.failure("deploy failed: built fine, but the new version crashed on start")
+	}
+	ui.detail(msg)
 	logs = strings.TrimSpace(logs)
 	if logs == "" && !previousServing {
 		// Nothing was rolled back, so the running container is the crashed one.
@@ -294,7 +364,7 @@ func finishCrashedNewVersion(cmd *cobra.Command, wc *watcherclient.Client, t *wa
 		}
 	}
 	if logs != "" {
-		fmt.Fprintf(errw, "--- last lines of the new version's output ---\n%s\n", tailLines(logs, 30))
+		ui.tail("--- last lines of the new version's output ---", tailLines(logs, 30))
 	}
 	return fmt.Errorf("deploy of %s failed: the new version crashed on start — its output: `qooq watch get %s` (watch logs shows the previous version, which is the one running)", t.Name, t.Name)
 }
@@ -371,7 +441,7 @@ var isTerminal = func(w io.Writer) bool {
 		return false
 	}
 	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0 && enableVTProcessing(f)
 }
 
 // explainLocal turns "nothing is listening" into the one command that fixes

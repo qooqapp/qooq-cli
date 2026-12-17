@@ -25,6 +25,10 @@ type localConfig struct {
 	// Access is who can open the apps: "lan" (this machine and the local
 	// network — a phone on the same Wi-Fi) or "local" (this machine only).
 	Access string `yaml:"access,omitempty"`
+	// Output is how `qooq deploy` reports on a terminal: "simple" (the
+	// default, a short checklist) or "detailed". Piped output is the same
+	// either way. QOOQ_OUTPUT and --verbose override it.
+	Output string `yaml:"output,omitempty"`
 }
 
 const (
@@ -74,9 +78,22 @@ func (c localConfig) validate() error {
 	return nil
 }
 
+// outputProblem says what is wrong with an output value written into
+// config.yaml by hand. It is a warning, never an error: a display preference
+// must not stop `qooq up` (or a deploy). `qooq config set` refuses it outright.
+func (c localConfig) outputProblem() string {
+	if c.Output == "" || validOutputMode(c.Output) {
+		return ""
+	}
+	return fmt.Sprintf("config.yaml has output %q, which is not %s or %s; using %s (fix: qooq config set output %s)", c.Output, outputSimple, outputDetailed, outputSimple, outputSimple)
+}
+
 func saveLocalConfig(home string, c localConfig) error {
 	if err := c.validate(); err != nil {
 		return err
+	}
+	if c.Output != "" && !validOutputMode(c.Output) {
+		return fmt.Errorf("output %q: use %q (a short checklist) or %q (every step with its details)", c.Output, outputSimple, outputDetailed)
 	}
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return err
@@ -198,8 +215,11 @@ kept in ~/.qooq/config.yaml.
   ingress.port   port apps get a <name>.localhost address on (default 80; 0 = off)
   access         lan (default): this machine and the local network can open apps
                  local: this machine only
+  output         how qooq deploy reports on a terminal: simple (default) or
+                 detailed (QOOQ_OUTPUT and qooq deploy -v override it)
 
-Changes take effect the next time qooq starts: qooq down && qooq up.`,
+Changes to ingress.port and access take effect the next time qooq starts:
+qooq down && qooq up. output applies to the next deploy.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			home, err := qooqHome()
@@ -218,12 +238,19 @@ Changes take effect the next time qooq starts: qooq down && qooq up.`,
 				fmt.Fprintf(out, "ingress.port  %d (apps at %s)\n", port, ingressURLExample(port))
 			}
 			fmt.Fprintf(out, "access        %s\n", describeAccess(c))
+			if w := c.outputProblem(); w != "" {
+				fmt.Fprintf(out, "output        %s (not valid: deploys use simple; qooq config set output simple|detailed)\n", c.Output)
+			} else if c.Output == "" {
+				fmt.Fprintln(out, "output        simple (qooq deploy shows a short checklist; detailed: qooq config set output detailed)")
+			} else {
+				fmt.Fprintf(out, "output        %s\n", c.Output)
+			}
 			return nil
 		},
 	}
 	set := &cobra.Command{
 		Use:   "set KEY VALUE",
-		Short: "Change a setting (ingress.port, access)",
+		Short: "Change a setting (ingress.port, access, output)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			home, err := qooqHome()
@@ -243,11 +270,17 @@ Changes take effect the next time qooq starts: qooq down && qooq up.`,
 				c.IngressPort = &p
 			case "access":
 				c.Access = args[1]
+			case "output":
+				c.Output = args[1]
 			default:
-				return fmt.Errorf("unknown setting %q: use ingress.port or access", args[0])
+				return fmt.Errorf("unknown setting %q: use ingress.port, access or output", args[0])
 			}
 			if err := saveLocalConfig(home, c); err != nil {
 				return err
+			}
+			if args[0] == "output" {
+				fmt.Fprintf(cmd.ErrOrStderr(), "saved; the next qooq deploy on a terminal uses it\n")
+				return nil
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "saved; takes effect the next time qooq starts (qooq down && qooq up)\n")
 			if args[0] == "access" {
@@ -277,8 +310,10 @@ Changes take effect the next time qooq starts: qooq down && qooq up.`,
 				c.IngressPort = nil
 			case "access":
 				c.Access = ""
+			case "output":
+				c.Output = ""
 			default:
-				return fmt.Errorf("unknown setting %q: use ingress.port or access", args[0])
+				return fmt.Errorf("unknown setting %q: use ingress.port, access or output", args[0])
 			}
 			return saveLocalConfig(home, c)
 		},

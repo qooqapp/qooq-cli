@@ -104,6 +104,7 @@ Deploying content that is identical to what is already running does nothing;
 	f.BoolVar(&force, "force", false, "build even when the content is identical to what is deployed")
 	f.BoolVar(&noWait, "no-wait", false, "return after the upload instead of waiting for the build")
 	f.DurationVar(&timeout, "timeout", 15*time.Minute, "how long to wait for the build")
+	f.BoolP("verbose", "v", false, "on a terminal, show every step with its details (default: QOOQ_OUTPUT, else `qooq config set output`, else simple); piped output is the same either way")
 	return cmd
 }
 

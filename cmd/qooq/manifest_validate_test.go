@@ -34,6 +34,10 @@ func TestValidateCatchesWhatTheDeployWouldFailOn(t *testing.T) {
 			map[string]string{"index.html": "x"}, `did you mean "services"`},
 		{"misspelled service type", "version: 1\napp: x\nservices:\n  db:\n    type: postgress\n",
 			map[string]string{"index.html": "x"}, `did you mean "postgres"`},
+		{"misspelled nested key", "version: 1\napp: x\nbuild:\n  templte: static-nginx\n",
+			map[string]string{"index.html": "x"}, `unknown key "build.templte"`},
+		{"misspelled key under a service", "version: 1\napp: x\nservices:\n  db:\n    type: postgres\n    vesion: \"16\"\n",
+			map[string]string{"index.html": "x"}, `did you mean "version"`},
 		{"nothing to build", "version: 1\napp: x\nservices:\n  db:\n    type: postgres\n",
 			map[string]string{"notes.txt": "x"}, "no build: section"},
 	} {

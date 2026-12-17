@@ -229,6 +229,9 @@ containers instead, but needs the compose files from the qooq repository.`,
 			if err != nil {
 				return err
 			}
+			if w := cfg.outputProblem(); w != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+w)
+			}
 			port := cfg.ingressPort()
 			if ingress && port == 0 {
 				port = defaultIngressPort
@@ -336,12 +339,7 @@ containers instead, but needs the compose files from the qooq repository.`,
 func checkDocker() (string, error) {
 	cli := containerCLI()
 	if cli == "" {
-		return "", fmt.Errorf("no container engine found (docker or podman), and qooq needs one to run your apps.\n" +
-			"  Install one of these, open it once, then run qooq up again:\n" +
-			"    Docker Desktop  https://www.docker.com/products/docker-desktop/\n" +
-			"    OrbStack (Mac)  https://orbstack.dev\n" +
-			"    Podman          https://podman.io/docs/installation\n" +
-			"    Linux           https://docs.docker.com/engine/install/")
+		return "", noEngineError()
 	}
 	// Asked, not guessed from a socket file existing. The two report their
 	// version under different template keys.
@@ -350,7 +348,7 @@ func checkDocker() (string, error) {
 		format = "{{.Version.Version}}"
 	}
 	if out, err := engineCmd("info", "--format", format).CombinedOutput(); err != nil {
-		return "", engineDownError(cli, hostOS, string(out))
+		return "", engineDownAdvice(cli, hostOS, string(out), os.Getenv("DOCKER_HOST"), "")
 	}
 
 	// An explicit DOCKER_HOST is the operator's decision and is inherited by
@@ -366,6 +364,35 @@ func checkDocker() (string, error) {
 		return "", nil
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// noEngineError is what to do when neither docker nor podman is installed.
+func noEngineError() error {
+	return errors.New("no container engine found (docker or podman), and qooq needs one to run your apps.\n" +
+		"  Install one of these, open it once, then run qooq up again:\n" +
+		"    Docker Desktop  https://www.docker.com/products/docker-desktop/\n" +
+		"    OrbStack (Mac)  https://orbstack.dev\n" +
+		"    Podman          https://podman.io/docs/installation\n" +
+		"    Linux           https://docs.docker.com/engine/install/")
+}
+
+// The states `qooq status` reports for the container engine. Each but the
+// first comes with the advice noEngineError or engineDownError gives.
+const (
+	engineRunning      = "running"
+	engineNotRunning   = "not running"
+	engineNotInstalled = "not installed"
+	engineNoPermission = "no permission"
+)
+
+// engineDownState tells the two ways an installed engine fails to answer
+// apart, from what it said. It is the one place that decides, so the state
+// `qooq status` prints and the advice engineDownError gives cannot disagree.
+func engineDownState(cli, goos, output string) string {
+	if cli != "podman" && goos == "linux" && strings.Contains(strings.ToLower(output), "permission denied") {
+		return engineNoPermission
+	}
+	return engineNotRunning
 }
 
 // hostOS is runtime.GOOS, a variable so tests can ask for another OS's advice.
@@ -384,7 +411,7 @@ func engineDownError(cli, goos, output string) error {
 	switch {
 	case cli == "podman":
 		advice = cli + " is installed but not responding — on a Mac, start its machine (podman machine start) and try again"
-	case goos == "linux" && strings.Contains(strings.ToLower(output), "permission denied"):
+	case engineDownState(cli, goos, output) == engineNoPermission:
 		// Not "or use sudo": qooq run as root keeps its state and token in
 		// /root/.qooq, and every later command run as you then gets 401.
 		advice = "docker is running, but your user is not allowed to use it yet. Add yourself to the docker group:\n" +
@@ -396,6 +423,31 @@ func engineDownError(cli, goos, output string) error {
 			"  (and `sudo systemctl enable docker` to start it at boot), then try again"
 	default:
 		advice = cli + " is installed but not responding — start Docker Desktop or OrbStack and try again"
+	}
+	if said == "" {
+		return errors.New(advice)
+	}
+	return fmt.Errorf("%s\n  %s said: %s", advice, cli, said)
+}
+
+// engineDownAdvice is engineDownError for where the engine actually is. A
+// remote engine (DOCKER_HOST or a context over tcp/ssh) is not fixed by
+// starting anything on this machine, and a Colima context is started with
+// colima, not systemctl or Docker Desktop.
+func engineDownAdvice(cli, goos, output, endpoint, ctxName string) error {
+	said := strings.TrimSpace(firstLine(output))
+	var advice string
+	switch {
+	case strings.HasPrefix(endpoint, "tcp://") || strings.HasPrefix(endpoint, "ssh://"):
+		advice = "the " + cli + " engine at " + endpoint + " is not answering — it runs on another machine, so check that it is up and reachable from here (or unset DOCKER_HOST / switch `docker context` to use a local one)"
+	case ctxName == "colima" || strings.HasPrefix(ctxName, "colima-"):
+		start := "colima start"
+		if profile := strings.TrimPrefix(ctxName, "colima-"); profile != ctxName {
+			start += " " + profile
+		}
+		advice = "colima is not running — start it with:\n    " + start + "\n  then try again"
+	default:
+		return engineDownError(cli, goos, output)
 	}
 	if said == "" {
 		return errors.New(advice)
@@ -606,13 +658,18 @@ func stopDaemon(home string, d daemon) error {
 func statusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Show whether the qooq daemons are running",
+		Short: "Show whether the qooq daemons and the container engine are running, and how much disk is free",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			home, err := qooqHome()
 			if err != nil {
 				return err
 			}
 			fmt.Printf("state: %s\n\n", home)
+			// The engine first: with docker down the daemons may well be up
+			// and still unable to build or run anything, and that is the
+			// line that explains it.
+			engine := probeEngine(os.Getenv)
+			printEngine(os.Stdout, engine)
 			allUp := true
 			for _, d := range []daemon{qooqdDaemon(nil), watcherDaemon()} {
 				switch {
@@ -629,6 +686,7 @@ func statusCmd() *cobra.Command {
 					fmt.Printf("%-14s :%-5d down\n", d.name, d.port)
 				}
 			}
+			printDisk(os.Stdout, diskChecks(home, engine), os.Getenv)
 			if !allUp {
 				fmt.Println("\nstart them with: qooq up")
 			}

@@ -20,7 +20,7 @@ func TestFinishLocalNeedsInputWaitingOnComponent(t *testing.T) {
 		Name:            "web",
 		LastBuildStatus: statusNeedsInput,
 		LastBuildError:  `component "api" is not deployed yet`,
-	}, "")
+	}, "", nil)
 	if err == nil {
 		t.Fatal("want an error")
 	}
@@ -41,7 +41,7 @@ func TestFinishLocalNeedsInputMissingValue(t *testing.T) {
 		Name:            "web",
 		LastBuildStatus: statusNeedsInput,
 		MissingInputs:   []string{"STRIPE_KEY", "OTHER"},
-	}, "")
+	}, "", nil)
 	if err == nil {
 		t.Fatal("want an error")
 	}

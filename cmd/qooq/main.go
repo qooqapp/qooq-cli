@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -34,7 +35,15 @@ var version = "dev"
 
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+		var code exitCode
+		if errors.As(err, &code) {
+			os.Exit(int(code))
+		}
+		prefix := "error:"
+		if colorAllowed(os.Stderr) {
+			prefix = ansiRed + prefix + ansiReset
+		}
+		fmt.Fprintln(os.Stderr, prefix, err)
 		if hint := unreachableHint(err); hint != "" {
 			fmt.Fprintln(os.Stderr, hint)
 		}
