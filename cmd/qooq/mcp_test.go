@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -46,6 +47,13 @@ func mcpSession(t *testing.T, self string, reqs ...string) []map[string]any {
 		}
 		msgs = append(msgs, m)
 	}
+	// Tool calls answer concurrently, so in whatever order they finish; the
+	// tests read replies in the order of their (numeric) ids.
+	sort.SliceStable(msgs, func(i, j int) bool {
+		a, _ := msgs[i]["id"].(float64)
+		b, _ := msgs[j]["id"].(float64)
+		return a < b
+	})
 	return msgs
 }
 

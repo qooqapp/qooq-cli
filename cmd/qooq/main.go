@@ -43,7 +43,7 @@ func main() {
 		if colorAllowed(os.Stderr) {
 			prefix = ansiRed + prefix + ansiReset
 		}
-		fmt.Fprintln(os.Stderr, prefix, err)
+		fmt.Fprintln(os.Stderr, prefix, maskToken(err))
 		if hint := unreachableHint(err); hint != "" {
 			fmt.Fprintln(os.Stderr, hint)
 		}

@@ -70,6 +70,7 @@ every later one updates it.
 
 Where it goes: to qooq on this machine (start it with ` + "`qooq up`" + `), or with
 --cloud to the qooq Cloud server you signed in to with ` + "`qooq auth login`" + `.
+Without a sign-in (an agent, CI), set QOOQ_CONTROL_TOKEN and QOOQ_ACCOUNT.
 
 What is uploaded:
   - in a git repository: tracked and untracked files that .gitignore lets through
@@ -88,16 +89,20 @@ Deploying content that is identical to what is already running does nothing;
 				dir = args[0]
 			}
 			if !cloud {
+				if cmd.Flags().Changed("token-file") {
+					return errors.New("--token-file is for qooq Cloud: add --cloud (a local deploy does not use it)")
+				}
 				return runLocalDeploy(cmd, dir, name, ns, force, noWait, timeout, o.output)
 			}
 			return runDeploy(cmd, &o, dir, name, ns, force, noWait, timeout)
 		},
 	}
 	f := cmd.Flags()
+	f.StringVar(&tokenFile, "token-file", "", "with --cloud: qooq Cloud API token read from this file (\"-\" = stdin; mode 600); wins over QOOQ_CONTROL_TOKEN")
 	f.BoolVar(&cloud, "cloud", false, "deploy to qooq Cloud instead of this machine")
 	f.StringVar(&watcherAddr, "watcher-addr", watcherAddr, "qooq-watcher base URL for a local deploy (default: QOOQ_WATCHER_ADDR env)")
 	f.StringVar(&o.addr, "addr", "", "with --cloud: "+controlAddrHelp)
-	f.StringVar(&o.account, "account", "", "with --cloud: account slug (default: the account you signed in with)")
+	f.StringVar(&o.account, "account", "", "with --cloud: account slug (default: $QOOQ_ACCOUNT when QOOQ_CONTROL_TOKEN is set, else the account you signed in with)")
 	f.StringVarP(&o.output, "output", "o", "table", "output format: table|json")
 	f.StringVar(&name, "name", "", "service name (default: qooq.yaml's app, else the directory name)")
 	f.StringVarP(&ns, "namespace", "n", "default", "namespace")
@@ -121,7 +126,7 @@ func runDeploy(cmd *cobra.Command, o *projectOpts, dir, flagName, ns string, for
 	if err != nil {
 		return err
 	}
-	c, acct, err := o.connect()
+	c, acct, err := o.connect(cmd.Context())
 	if err != nil {
 		return err
 	}

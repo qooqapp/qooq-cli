@@ -57,8 +57,17 @@ func isEnvFile(rel string) bool {
 	return strings.HasPrefix(filepath.Base(rel), ".env")
 }
 
+// gitCmd runs git in dir without the qooq Cloud credentials in its
+// environment: a repository's config can make git run its own commands
+// (core.fsmonitor, hooks).
+func gitCmd(dir string, args ...string) *exec.Cmd {
+	c := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	c.Env = withoutCloudEnv(os.Environ())
+	return c
+}
+
 func isGitWorkTree(dir string) bool {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree").Output()
+	out, err := gitCmd(dir, "rev-parse", "--is-inside-work-tree").Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
@@ -109,7 +118,7 @@ func listFiles(dir string) (*fileSet, error) {
 // gitFiles: tracked plus untracked-but-not-ignored. This is "what .gitignore
 // lets through", so a node_modules the project already ignores never goes up.
 func gitFiles(dir string) ([]string, error) {
-	out, err := exec.Command("git", "-C", dir, "ls-files", "-co", "--exclude-standard", "-z").Output()
+	out, err := gitCmd(dir, "ls-files", "-co", "--exclude-standard", "-z").Output()
 	if err != nil {
 		return nil, fmt.Errorf("git ls-files in %s: %w", dir, err)
 	}

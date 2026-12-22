@@ -14,3 +14,4 @@ CLAUDE.md
 # 本機開發用的 workspace（make workspace），指向 ../qooq；release 一律用 go.mod 釘的版本
 go.work
 go.work.sum
+/cmd/qooq/qooq

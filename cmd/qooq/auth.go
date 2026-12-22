@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,7 +49,7 @@ const cloudAddr = "https://console.qooqapp.com"
 // controlAddrHelp describes the --control-addr/--addr flags. It names qooq
 // Cloud first: the development default is still the default, but a newcomer
 // reading help should not take a localhost address for the place to sign in.
-const controlAddrHelp = "qooq Cloud address, normally " + cloudAddr + " (default: $QOOQ_CONTROL_ADDR, else where you last signed in, else a local development server at " + defaultControlAddr + ")"
+const controlAddrHelp = "qooq Cloud address, normally " + cloudAddr + " (default: $QOOQ_CONTROL_ADDR, else " + cloudAddr + " when $QOOQ_CONTROL_TOKEN is set, else where you last signed in, else a local development server at " + defaultControlAddr + ")"
 
 // signInHint is the sign-in command to suggest for addr. Nobody who has never
 // signed in means the development default: the hint then names qooq Cloud,
@@ -92,18 +94,22 @@ func authCmd() *cobra.Command {
 			"qooq Cloud offers, and stores the token it issues.\n\n" +
 			"On a machine with no browser — a server over SSH, a container —\n" +
 			"use --with-token and paste a token from the console instead.\n\n" +
+			"An agent or a CI job need not sign in at all: set QOOQ_CONTROL_TOKEN\n" +
+			"to a token from the console and QOOQ_ACCOUNT to its account. It takes\n" +
+			"precedence over any stored login, is never written to disk, and points\n" +
+			"commands at " + cloudAddr + " unless QOOQ_CONTROL_ADDR says otherwise.\n\n" +
 			"qooq Cloud is at " + cloudAddr + ":\n" +
 			"  qooq auth login --control-addr " + cloudAddr + "\n" +
 			"Later commands use the address you last signed in to.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if withToken {
-				return loginWithToken(cmd.Context(), controlAddr(addr), account)
+				return loginWithToken(cmd.Context(), storedControlAddr(addr), account)
 			}
-			return loginViaBrowser(cmd.Context(), controlAddr(addr), account)
+			return loginViaBrowser(cmd.Context(), storedControlAddr(addr), account)
 		},
 	}
-	login.Flags().StringVar(&addr, "control-addr", "", controlAddrHelp)
+	login.Flags().StringVar(&addr, "control-addr", "", strings.ReplaceAll(controlAddrHelp, " when $QOOQ_CONTROL_TOKEN is set", " never from $QOOQ_CONTROL_TOKEN here"))
 	login.Flags().StringVar(&account, "account", "", "account to issue the token for (default: your personal account)")
 	login.Flags().BoolVar(&withToken, "with-token", false, "read a token from stdin instead of opening a browser (needs --account)")
 	cmd.AddCommand(login)
@@ -111,12 +117,19 @@ func authCmd() *cobra.Command {
 	status := &cobra.Command{
 		Use:   "status",
 		Short: "Show who this machine is signed in as",
-		Args:  cobra.NoArgs,
+		Long: "Shows the stored login for the qooq Cloud address, or, when\n" +
+			"QOOQ_CONTROL_TOKEN is set, that it is in use (never its value).",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if explicitToken() {
+				return envAuthStatus(cmd.Context(), cmd.OutOrStdout(), addr, account)
+			}
 			return authStatus(cmd.Context(), controlAddr(addr))
 		},
 	}
 	status.Flags().StringVar(&addr, "control-addr", "", "qooq Cloud address")
+	status.Flags().StringVar(&tokenFile, "token-file", "", "qooq Cloud API token read from this file (\"-\" = stdin; mode 600); wins over QOOQ_CONTROL_TOKEN")
+	status.Flags().StringVar(&account, "account", "", "with QOOQ_CONTROL_TOKEN: the token's account (default: $QOOQ_ACCOUNT)")
 	cmd.AddCommand(status)
 
 	logout := &cobra.Command{
@@ -126,7 +139,7 @@ func authCmd() *cobra.Command {
 			"revoked on the console's API token page — this is not a revocation.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return authLogout(controlAddr(addr))
+			return authLogout(storedControlAddr(addr))
 		},
 	}
 	logout.Flags().StringVar(&addr, "control-addr", "", "qooq Cloud address")
@@ -135,12 +148,24 @@ func authCmd() *cobra.Command {
 	return cmd
 }
 
-func controlAddr(flag string) string {
+// controlAddr is the address for commands that use an explicit token when one
+// is given: such a token comes from the console, so it is for qooq Cloud, not
+// for the development default or wherever this machine last signed in.
+func controlAddr(flag string) string { return resolveControlAddr(flag, explicitToken()) }
+
+// storedControlAddr is the address for login and logout, which deal with the
+// stored sign-in: an explicit token does not move them to qooq Cloud.
+func storedControlAddr(flag string) string { return resolveControlAddr(flag, false) }
+
+func resolveControlAddr(flag string, explicit bool) string {
 	if flag != "" {
 		return movedAddr(strings.TrimRight(flag, "/"))
 	}
 	if e := os.Getenv("QOOQ_CONTROL_ADDR"); e != "" {
 		return movedAddr(strings.TrimRight(e, "/"))
+	}
+	if explicit {
+		return cloudAddr
 	}
 	// Where you last signed in: having signed in with --control-addr, nobody
 	// expects the next command to go back to the development default.
@@ -322,7 +347,85 @@ func authStatus(ctx context.Context, addr string) error {
 		fmt.Printf("  signed in as %s\n", login.User)
 	}
 	fmt.Printf("  since    %s\n", login.SignedInAt.Local().Format(time.RFC3339))
+	// Token details when the server has them; a failure leaves the block out.
+	if info, err := client.Token(ctx); err == nil {
+		printTokenInfo(os.Stdout, info)
+	}
 	return nil
+}
+
+// envAuthStatus reports QOOQ_CONTROL_TOKEN: that it is in use and whether it
+// works for the account, never the token itself.
+func envAuthStatus(ctx context.Context, w io.Writer, flagAddr, flagAccount string) error {
+	// Resolved before anything is printed: a missing account is an error
+	// with nothing on stdout, not a half status a script would parse.
+	creds, err := resolveCloudCtx(ctx, flagAddr, flagAccount)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "%s\n", creds.addr)
+	if creds.fromFile {
+		fmt.Fprintf(w, "  using    token from file (--token-file; it takes precedence over any stored login)\n")
+	} else {
+		fmt.Fprintf(w, "  using    %s (it takes precedence over any stored login)\n", envControlToken)
+	}
+	acc, err := creds.client().Account(ctx, creds.account)
+	if err != nil {
+		var api *controlclient.APIError
+		code := controlclient.StatusCode(err)
+		if errors.As(err, &api) && code == http.StatusForbidden && api.Code == "token_forbidden" {
+			// A scoped token without account.read: ask the token endpoint,
+			// which any valid token may call. Only a 401 means not accepted.
+			info, terr := creds.client().Token(ctx)
+			if terr == nil {
+				fmt.Fprintf(w, "  account  %s (this token cannot read account details)\n", cleanField(creds.account, 80))
+				printTokenInfo(w, info)
+				return nil
+			}
+			if controlclient.StatusCode(terr) != http.StatusUnauthorized {
+				return maskToken(terr)
+			}
+			code = http.StatusUnauthorized
+		}
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			fmt.Fprintf(w, "  %s is not accepted for account %s (expired, revoked, or for another account or server)\n", tokenName(creds), creds.account)
+			return nil
+		}
+		return maskToken(err)
+	}
+	name := acc.DisplayName
+	if name == "" {
+		name = acc.Slug
+	}
+	fmt.Fprintf(w, "  account  %s (%s, %s)\n", acc.Slug, name, acc.Kind)
+	// What the token may do. An old server (404), a login session (400
+	// token_required) or any other failure just leaves the block out.
+	if info, err := creds.client().Token(ctx); err == nil {
+		printTokenInfo(w, info)
+	}
+	return nil
+}
+
+func printTokenInfo(w io.Writer, info *controlclient.TokenInfo) {
+	join := func(v []string) string {
+		out := make([]string, 0, len(v))
+		for _, x := range v {
+			out = append(out, cleanField(x, 80))
+		}
+		return strings.Join(out, ", ")
+	}
+	if info.Name != "" {
+		fmt.Fprintf(w, "  token    %s\n", cleanField(info.Name, 80))
+	}
+	if info.Preset != "" {
+		fmt.Fprintf(w, "  preset   %s\n", cleanField(info.Preset, 80))
+	}
+	if len(info.Scopes) > 0 {
+		fmt.Fprintf(w, "  scopes   %s\n", join(info.Scopes))
+	}
+	if len(info.EffectiveActions) > 0 {
+		fmt.Fprintf(w, "  actions  %s\n", join(info.EffectiveActions))
+	}
 }
 
 func authLogout(addr string) error {
@@ -340,8 +443,16 @@ func authLogout(addr string) error {
 			removed++
 		}
 	}
+	// logout has no --token-file, so the environment is the only explicit
+	// token it can be told about.
+	envNote := func() {
+		if envToken() != "" {
+			fmt.Printf("note: %s is set in this environment and still in effect; unset it to stop using it\n", envControlToken)
+		}
+	}
 	if removed == 0 {
 		fmt.Printf("not signed in to %s\n", addr)
+		envNote()
 		return nil
 	}
 	if err := saveStore(store); err != nil {
@@ -349,6 +460,7 @@ func authLogout(addr string) error {
 	}
 	fmt.Printf("forgot the token for %s\n", addr)
 	fmt.Println("it is still valid until you revoke it on the console's API token page")
+	envNote()
 	return nil
 }
 

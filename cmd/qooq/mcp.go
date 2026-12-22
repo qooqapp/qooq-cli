@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -42,6 +45,13 @@ type mcpTool struct {
 	// working directory to run in ("" = inherit), cleanup runs afterwards.
 	args    func(a mcpArgs) (args []string, dir string, cleanup func(), err error) `json:"-"`
 	timeout time.Duration                                                          `json:"-"`
+	// run, when set, answers the call in-process instead of running a
+	// subprocess (the qooq Cloud tools, mcp_cloud.go). It must not write to
+	// os.Stdout, which is the protocol channel.
+	run func(ctx context.Context, a mcpArgs) (text string, isErr bool) `json:"-"`
+	// exclusive tools run one at a time (the deploys); the rest run as they
+	// come.
+	exclusive bool `json:"-"`
 }
 
 type mcpArgs map[string]any
@@ -94,7 +104,7 @@ func mcpTools() []mcpTool {
 			return append(append([]string{}, cli...), n), "", nil, err
 		}
 	}
-	return []mcpTool{
+	return append([]mcpTool{
 		{
 			Name: "qooq_status",
 			Description: "Check whether qooq is running on this machine (its two daemons, qooqd and qooq-watcher). " +
@@ -142,7 +152,8 @@ func mcpTools() []mcpTool {
 				}
 				return a.namespace(args), dir, nil, nil
 			},
-			timeout: 20 * time.Minute,
+			timeout:   20 * time.Minute,
+			exclusive: true,
 		},
 		{
 			Name:        "qooq_list",
@@ -276,7 +287,7 @@ func mcpTools() []mcpTool {
 				return a.namespace([]string{"secret", "ls"}), "", nil, nil
 			},
 		},
-	}
+	}, mcpCloudTools()...)
 }
 
 // valuesViaFiles writes each value to a private temp file and returns
@@ -315,6 +326,15 @@ func valuesViaFiles(vals map[string]any) ([]string, func(), error) {
 const maxToolOutput = 48 << 10
 
 func runTool(ctx context.Context, self string, t mcpTool, a mcpArgs) (string, bool) {
+	if t.run != nil {
+		timeout := t.timeout
+		if timeout == 0 {
+			timeout = time.Minute
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return t.run(ctx, a)
+	}
 	args, dir, cleanup, err := t.args(a)
 	if cleanup != nil {
 		defer cleanup()
@@ -330,6 +350,8 @@ func runTool(ctx context.Context, self string, t mcpTool, a mcpArgs) (string, bo
 	defer cancel()
 	cmd := exec.CommandContext(ctx, self, args...)
 	cmd.Dir = dir
+	// The local tools never call qooq Cloud; the token stays in this process.
+	cmd.Env = withoutCloudEnv(os.Environ())
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -359,16 +381,33 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// serveMCP answers requests from in on out until in closes. Calls run one at
-// a time: a deploy holds the line, which is what an agent waiting on it wants,
-// and it keeps the output ordering trivially correct.
+// serveMCP answers requests from in on out until in closes.
+//
+// Tool calls run concurrently, each with its own context: a deploy can take
+// twenty minutes, and the agent must still get answers to ping, tools/list and
+// other calls meanwhile, and be able to cancel it (notifications/cancelled).
+// Tools marked exclusive (the two deploys) still run one at a time. When in
+// closes, calls already running are finished and answered before returning.
 func serveMCP(ctx context.Context, in io.Reader, out io.Writer, self string) error {
-	tools := mcpTools()
+	return serveMCPTools(ctx, in, out, self, mcpTools())
+}
+
+func serveMCPTools(ctx context.Context, in io.Reader, out io.Writer, self string, tools []mcpTool) error {
 	byName := map[string]mcpTool{}
 	for _, t := range tools {
 		byName[t.Name] = t
 	}
-	enc := json.NewEncoder(out)
+
+	var (
+		writeMu   sync.Mutex // one JSON message per line, never interleaved
+		writeErr  error
+		enc       = json.NewEncoder(out)
+		flightMu  sync.Mutex
+		inFlight  = map[string]context.CancelFunc{}
+		cancelled = map[string]bool{}
+		exclusive sync.Mutex
+		wg        sync.WaitGroup
+	)
 	reply := func(id json.RawMessage, result any, rerr *rpcError) error {
 		msg := map[string]any{"jsonrpc": "2.0", "id": id}
 		if rerr != nil {
@@ -376,8 +415,14 @@ func serveMCP(ctx context.Context, in io.Reader, out io.Writer, self string) err
 		} else {
 			msg["result"] = result
 		}
-		return enc.Encode(msg)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if writeErr == nil {
+			writeErr = enc.Encode(msg)
+		}
+		return writeErr
 	}
+	defer wg.Wait()
 
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
@@ -394,7 +439,23 @@ func serveMCP(ctx context.Context, in io.Reader, out io.Writer, self string) err
 			continue
 		}
 		if len(m.ID) == 0 {
-			continue // a notification (initialized, cancelled…): nothing to answer
+			// A notification: nothing to answer. Cancellation is the one
+			// that changes anything.
+			if m.Method == "notifications/cancelled" {
+				var p struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(m.Params, &p) == nil {
+					key := rpcIDKey(p.RequestID)
+					flightMu.Lock()
+					if cancel, ok := inFlight[key]; ok {
+						cancelled[key] = true
+						cancel()
+					}
+					flightMu.Unlock()
+				}
+			}
+			continue
 		}
 		var err error
 		switch m.Method {
@@ -415,7 +476,9 @@ func serveMCP(ctx context.Context, in io.Reader, out io.Writer, self string) err
 				"serverInfo":      map[string]any{"name": "qooq", "version": version},
 				"instructions": "qooq deploys projects on this machine and returns working URLs. " +
 					"Typical flow: qooq_status (qooq_up if it is not running) → qooq_deploy with the project's absolute path → " +
-					"open the returned URL to confirm. When a deploy fails, read qooq_build_log; when it runs but misbehaves, qooq_logs.",
+					"open the returned URL to confirm. When a deploy fails, read qooq_build_log; when it runs but misbehaves, qooq_logs. " +
+					"To deploy to qooq Cloud instead, use the qooq_cloud_* tools (qooq_cloud_deploy, qooq_cloud_status, qooq_cloud_logs, qooq_cloud_list); " +
+					"they need QOOQ_CONTROL_TOKEN and QOOQ_ACCOUNT in this server's environment, or a `qooq auth login`.",
 			}, nil)
 		case "ping":
 			err = reply(m.ID, map[string]any{}, nil)
@@ -438,11 +501,40 @@ func serveMCP(ctx context.Context, in io.Reader, out io.Writer, self string) err
 			if p.Arguments == nil {
 				p.Arguments = mcpArgs{}
 			}
-			text, isErr := runTool(ctx, self, t, p.Arguments)
-			err = reply(m.ID, map[string]any{
-				"content": []map[string]any{{"type": "text", "text": text}},
-				"isError": isErr,
-			}, nil)
+			key := rpcIDKey(m.ID)
+			callCtx, cancel := context.WithCancel(ctx)
+			flightMu.Lock()
+			inFlight[key] = cancel
+			flightMu.Unlock()
+			wg.Add(1)
+			go func(id json.RawMessage) {
+				defer wg.Done()
+				defer cancel()
+				var text string
+				var isErr bool
+				if t.exclusive {
+					exclusive.Lock()
+					if callCtx.Err() == nil {
+						text, isErr = runTool(callCtx, self, t, p.Arguments)
+					}
+					exclusive.Unlock()
+				} else {
+					text, isErr = runTool(callCtx, self, t, p.Arguments)
+				}
+				flightMu.Lock()
+				delete(inFlight, key)
+				wasCancelled := cancelled[key]
+				delete(cancelled, key)
+				flightMu.Unlock()
+				// A request the client cancelled gets no response (MCP spec).
+				if wasCancelled {
+					return
+				}
+				_ = reply(id, map[string]any{
+					"content": []map[string]any{{"type": "text", "text": text}},
+					"isError": isErr,
+				}, nil)
+			}(m.ID)
 		default:
 			err = reply(m.ID, nil, &rpcError{-32601, "method not found: " + m.Method})
 		}
@@ -451,6 +543,16 @@ func serveMCP(ctx context.Context, in io.Reader, out io.Writer, self string) err
 		}
 	}
 	return sc.Err()
+}
+
+// rpcIDKey makes a JSON-RPC id comparable: 1 and "1" stay different, and
+// whitespace does not matter.
+func rpcIDKey(id json.RawMessage) string {
+	var b bytes.Buffer
+	if json.Compact(&b, id) != nil {
+		return string(id)
+	}
+	return b.String()
 }
 
 func mcpCmd() *cobra.Command {
@@ -467,9 +569,22 @@ Register it once with your agent:
   qooq mcp install --agent cursor   # Cursor (~/.cursor/mcp.json)
   qooq mcp install --agent codex    # Codex ($CODEX_HOME/config.toml)
 
-It talks to the qooq on this machine (QOOQ_ADDR / QOOQ_WATCHER_ADDR apply).`,
+It talks to the qooq on this machine (QOOQ_ADDR / QOOQ_WATCHER_ADDR apply).
+The qooq_cloud_* tools deploy to qooq Cloud instead; give the server
+QOOQ_CONTROL_TOKEN and QOOQ_ACCOUNT in its environment, or a token file only
+this server reads (--token-file PATH, mode 600; register it with
+` + "`qooq mcp install --cloud-token-file PATH`" + `), or run ` + "`qooq auth login`" + `.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// stdin is the protocol here, so "-" cannot also carry a token.
+			if tokenFile == "-" {
+				return errors.New("--token-file - cannot be used with qooq mcp: stdin carries the MCP protocol; give a file")
+			}
+			if tokenFile != "" {
+				if _, err := readTokenFile(tokenFile); err != nil {
+					return maskToken(err)
+				}
+			}
 			self, err := os.Executable()
 			if err != nil {
 				return err
@@ -477,6 +592,7 @@ It talks to the qooq on this machine (QOOQ_ADDR / QOOQ_WATCHER_ADDR apply).`,
 			return serveMCP(cmd.Context(), os.Stdin, os.Stdout, self)
 		},
 	}
+	cmd.Flags().StringVar(&tokenFile, "token-file", "", "qooq Cloud API token read from this file (mode 600) for the qooq_cloud_* tools; wins over QOOQ_CONTROL_TOKEN")
 	cmd.AddCommand(mcpInstallCmd())
 	return cmd
 }
@@ -486,7 +602,7 @@ It talks to the qooq on this machine (QOOQ_ADDR / QOOQ_WATCHER_ADDR apply).`,
 // an agent started from a dock or an IDE often has a shorter PATH than the
 // shell qooq was installed from.
 func mcpInstallCmd() *cobra.Command {
-	var agent string
+	var agent, cloudTokenFile string
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "Register the qooq MCP server with an AI agent (claude, cursor, codex)",
@@ -504,22 +620,40 @@ func mcpInstallCmd() *cobra.Command {
 				return err
 			}
 			w := cmd.ErrOrStderr()
+			serve := []string{"mcp"}
+			if cloudTokenFile != "" {
+				if cloudTokenFile == "-" {
+					return errors.New("--cloud-token-file needs a file path, not stdin")
+				}
+				abs, err := filepath.Abs(cloudTokenFile)
+				if err != nil {
+					return err
+				}
+				// Checked now so a wrong path or mode is found here, not
+				// when the agent's server fails to start. The token itself
+				// is never put in the registration.
+				if _, err := readTokenFile(abs); err != nil {
+					return maskToken(err)
+				}
+				serve = append(serve, "--token-file", abs)
+			}
 			switch agent {
 			case "claude":
-				manual := fmt.Sprintf("claude mcp add --scope user qooq -- %s mcp", self)
+				manual := fmt.Sprintf("claude mcp add --scope user qooq -- %s %s", self, strings.Join(serve, " "))
 				claude, err := exec.LookPath("claude")
 				if err != nil {
 					fmt.Fprintf(w, "the claude command is not on PATH; run this where it is:\n  %s\n", manual)
 					return nil
 				}
-				c := exec.CommandContext(cmd.Context(), claude, "mcp", "add", "--scope", "user", "qooq", "--", self, "mcp")
+				cargs := append([]string{"mcp", "add", "--scope", "user", "qooq", "--", self}, serve...)
+				c := exec.CommandContext(cmd.Context(), claude, cargs...)
 				c.Stdout, c.Stderr = w, w
 				if err := c.Run(); err != nil {
 					return fmt.Errorf("%s: %w (already added? check with: claude mcp list)", manual, err)
 				}
 			case "cursor":
 				path := filepath.Join(home, ".cursor", "mcp.json")
-				if err := addCursorServer(path, self); err != nil {
+				if err := addCursorServer(path, self, serve[1:]...); err != nil {
 					return err
 				}
 				fmt.Fprintf(w, "added qooq to %s\n", path)
@@ -529,12 +663,20 @@ func mcpInstallCmd() *cobra.Command {
 					dir = h
 				}
 				path := filepath.Join(dir, "config.toml")
-				added, err := addCodexServer(path, self)
+				added, err := addCodexServer(path, self, serve[1:]...)
 				if err != nil {
 					return err
 				}
 				if !added {
 					fmt.Fprintf(w, "%s already has [mcp_servers.qooq]; left it as it is\n", path)
+					if cloudTokenFile != "" {
+						args := make([]string, len(serve))
+						for i, a := range serve {
+							args[i] = strconv.Quote(a)
+						}
+						fmt.Fprintf(w, "--cloud-token-file was NOT applied. To use it, set this line in that table by hand:\n  args = [%s]\n", strings.Join(args, ", "))
+						return errors.New("--cloud-token-file not applied: qooq is already registered with codex")
+					}
 					return nil
 				}
 				fmt.Fprintf(w, "added [mcp_servers.qooq] to %s\n", path)
@@ -546,12 +688,13 @@ func mcpInstallCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&agent, "agent", "claude", "which agent to register with: claude, cursor or codex")
+	cmd.Flags().StringVar(&cloudTokenFile, "cloud-token-file", "", "file holding a qooq Cloud API token (mode 600) that only this MCP server reads; the path is registered, never the token")
 	return cmd
 }
 
 // addCursorServer sets mcpServers.qooq in Cursor's mcp.json, keeping every
 // other server and setting that is already there.
-func addCursorServer(path, self string) error {
+func addCursorServer(path, self string, extra ...string) error {
 	cfg := map[string]any{}
 	data, err := os.ReadFile(path)
 	switch {
@@ -566,7 +709,7 @@ func addCursorServer(path, self string) error {
 	if servers == nil {
 		servers = map[string]any{}
 	}
-	servers["qooq"] = map[string]any{"command": self, "args": []string{"mcp"}}
+	servers["qooq"] = map[string]any{"command": self, "args": append([]string{"mcp"}, extra...)}
 	cfg["mcpServers"] = servers
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -581,7 +724,7 @@ func addCursorServer(path, self string) error {
 // addCodexServer appends an [mcp_servers.qooq] table to Codex's config.toml.
 // An existing one is left alone: rewriting TOML without a parser would risk
 // the rest of the user's file.
-func addCodexServer(path, self string) (bool, error) {
+func addCodexServer(path, self string, extra ...string) (bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
@@ -600,6 +743,10 @@ func addCodexServer(path, self string) (bool, error) {
 	if len(data) > 0 {
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "[mcp_servers.qooq]\ncommand = %s\nargs = [\"mcp\"]\n", strconv.Quote(self))
+	args := []string{strconv.Quote("mcp")}
+	for _, a := range extra {
+		args = append(args, strconv.Quote(a))
+	}
+	fmt.Fprintf(&b, "[mcp_servers.qooq]\ncommand = %s\nargs = [%s]\n", strconv.Quote(self), strings.Join(args, ", "))
 	return true, os.WriteFile(path, b.Bytes(), 0o644)
 }

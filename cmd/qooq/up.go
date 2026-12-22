@@ -540,9 +540,7 @@ func startDaemon(home string, d daemon, extraEnv []string) (alreadyRunning bool,
 	c.Dir = home
 	c.Stdout = logOut
 	c.Stderr = logOut
-	c.Env = os.Environ()
-	c.Env = append(c.Env, extraEnv...)
-	c.Env = append(c.Env, launchEnv...)
+	c.Env = daemonEnv(os.Environ(), extraEnv, launchEnv)
 	detach(c)
 
 	if err := c.Start(); err != nil {
@@ -708,4 +706,15 @@ func authRestartHint(daemons []daemon) string {
 		}
 	}
 	return "qooq down && qooq up"
+}
+
+// daemonEnv is the environment a daemon is started with: this shell's, minus
+// the qooq Cloud credentials — the daemons have no use for them, and the
+// process runtime hands its environment on to repository code — plus extra.
+func daemonEnv(base []string, extra ...[]string) []string {
+	env := withoutCloudEnv(base)
+	for _, e := range extra {
+		env = append(env, e...)
+	}
+	return env
 }

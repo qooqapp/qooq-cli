@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/signal"
 	"regexp"
@@ -39,6 +38,8 @@ const (
 
 type projectOpts struct {
 	addr, account, output string
+	// creds is what connect resolved, kept for explain.
+	creds cloudCreds
 }
 
 func projectCmd() *cobra.Command {
@@ -46,7 +47,8 @@ func projectCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "project", Short: "Create, deploy and inspect services on qooq Cloud"}
 	pf := cmd.PersistentFlags()
 	pf.StringVar(&o.addr, "addr", "", controlAddrHelp)
-	pf.StringVar(&o.account, "account", "", "account slug (default: the account you signed in with)")
+	pf.StringVar(&tokenFile, "token-file", "", "qooq Cloud API token read from this file (\"-\" = stdin; mode 600); wins over QOOQ_CONTROL_TOKEN")
+	pf.StringVar(&o.account, "account", "", "account slug (default: $QOOQ_ACCOUNT when QOOQ_CONTROL_TOKEN is set, else the account you signed in with)")
 	pf.StringVarP(&o.output, "output", "o", "table", "output format: table|json")
 
 	// Each command gets its own namespace variable: when ls and create shared
@@ -59,7 +61,7 @@ func projectCmd() *cobra.Command {
 	ls := &cobra.Command{
 		Use: "ls", Short: "List services", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -104,7 +106,7 @@ func projectCmd() *cobra.Command {
 				}
 				req.Source, req.RepoURL, req.Branch, req.AuthToken = "git", repo, branch, authToken
 			}
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -137,7 +139,7 @@ func projectCmd() *cobra.Command {
 	get := &cobra.Command{
 		Use: "get NAME", Short: "Show one service in full", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -170,7 +172,7 @@ does not start is rolled back to the previous version, and the command exits
 non-zero with the reason.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -220,7 +222,7 @@ non-zero with the reason.`,
 	logs := &cobra.Command{
 		Use: "logs NAME", Short: "Print what the running app writes (--build: the last build's output)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -269,7 +271,7 @@ non-zero with the reason.`,
 			if !yes {
 				return errors.New("this deletes the service and removes the running deployment; pass --yes to confirm")
 			}
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -292,7 +294,7 @@ non-zero with the reason.`,
 	rollback := &cobra.Command{
 		Use: "rollback NAME", Short: "Put the version before the running one back (run again to go forward)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -325,7 +327,7 @@ value from a file, so a secret does not end up in your shell history; KEY= with
 nothing after it clears that input. A secret's value is never shown back.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, acct, err := o.connect()
+			c, acct, err := o.connect(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -365,7 +367,7 @@ nothing after it clears that input. A secret's value is never shown back.`,
 		c := &cobra.Command{
 			Use: use + " NAME", Short: short, Args: cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, acct, err := o.connect()
+				cl, acct, err := o.connect(cmd.Context())
 				if err != nil {
 					return err
 				}
@@ -404,54 +406,36 @@ nothing after it clears that input. A secret's value is never shown back.`,
 
 // --- connection ---
 
-// connect builds a client from the stored login. Not being signed in is the
-// commonest failure here, so it gets its own sentence with the next command.
-func (o *projectOpts) connect() (*controlclient.Client, string, error) {
+// connect builds a client from QOOQ_CONTROL_TOKEN or the stored login. Not
+// being signed in is the commonest failure here, so it gets its own sentence
+// with the next command.
+func (o *projectOpts) connect(ctx context.Context) (*controlclient.Client, string, error) {
 	if o.output != "table" && o.output != "json" {
 		return nil, "", fmt.Errorf("--output must be table or json, got %q", o.output)
 	}
-	addr := controlAddr(o.addr)
-	login, ok, err := loadLogin(addr)
+	creds, err := resolveCloudCtx(ctx, o.addr, o.account)
 	if err != nil {
 		return nil, "", err
 	}
-	if !ok || login.Token == "" {
-		return nil, "", notSignedIn(addr)
-	}
-	acct := o.account
-	if acct == "" {
-		acct = login.Account
-	}
-	return controlclient.New(addr, controlclient.WithToken(login.Token), controlclient.WithUserAgent(cliUserAgent())), acct, nil
+	o.creds = creds
+	return creds.client(), creds.account, nil
 }
 
 func notSignedIn(addr string) error {
 	where, command := signInHint(addr)
-	return fmt.Errorf("not signed in to %s: run `%s`", where, command)
+	return fmt.Errorf("not signed in to %s: run `%s` (or set %s and %s)", where, command, envControlToken, envAccount)
 }
 
-// explain turns a 401 into the next step; other errors pass through.
+// explain turns a 401 into the next step, a scoped token's 403 into plain
+// words, and drops the route from the rest.
 func (o *projectOpts) explain(err error) error {
-	if controlclient.StatusCode(err) == http.StatusUnauthorized {
-		addr := controlAddr(o.addr)
-		return fmt.Errorf("the stored token for %s is not accepted (expired or revoked): run `qooq auth login --control-addr %s`", addr, addr)
+	creds := o.creds
+	if creds.addr == "" {
+		creds.addr = controlAddr(o.addr)
+		creds.fromEnv = explicitToken()
+		creds.fromFile = tokenFile != ""
 	}
-	// The server's sentence, without the route in front of it: "control PUT
-	// /apis/v1/accounts/…/source: some_code: … (4xx)" buried the one
-	// part a person (or an agent) acts on. The code stays, at the end, for
-	// anything matching on it.
-	var api *controlclient.APIError
-	if errors.As(err, &api) && api.Message != "" {
-		msg, code := api.Message, ""
-		if i := strings.Index(msg, ": "); i > 0 && !strings.Contains(msg[:i], " ") {
-			code, msg = msg[:i], msg[i+2:]
-		}
-		if code != "" {
-			return fmt.Errorf("%s (%s)", msg, code)
-		}
-		return errors.New(msg)
-	}
-	return err
+	return explainCloud(err, creds)
 }
 
 // find resolves NAME (and optional namespace) to one project.
@@ -475,9 +459,9 @@ func pickProject(ps []controlclient.Project, ns, name string) (controlclient.Pro
 		return hits[0], nil
 	case 0:
 		if ns != "" {
-			return controlclient.Project{}, fmt.Errorf("no service %q in namespace %q", name, ns)
+			return controlclient.Project{}, fmt.Errorf("no service %q in namespace %q (%s)", name, ns, scopeHint)
 		}
-		return controlclient.Project{}, fmt.Errorf("no service named %q", name)
+		return controlclient.Project{}, fmt.Errorf("no service named %q (%s)", name, scopeHint)
 	}
 	var nss []string
 	for _, p := range hits {

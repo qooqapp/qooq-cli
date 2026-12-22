@@ -17,6 +17,10 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("QOOQ_HOME", dir)
+	// The developer's own qooq Cloud credentials must not reach a test.
+	for _, k := range []string{"QOOQ_CONTROL_TOKEN", "QOOQ_ACCOUNT", "QOOQ_CONTROL_ADDR"} {
+		os.Unsetenv(k)
+	}
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
