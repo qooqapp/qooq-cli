@@ -251,7 +251,7 @@ func loginViaBrowser(ctx context.Context, addr, account string, req loginRequest
 	gone := make(chan struct{})
 	var claimed atomic.Bool
 	var inflight sync.WaitGroup
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newCallbackServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		res := callbackResult{code: r.URL.Query().Get("code"), refused: r.URL.Query().Get("error")}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		switch {
@@ -307,7 +307,7 @@ func loginViaBrowser(ctx context.Context, addr, account string, req loginRequest
 				_ = revokeIssued(addr, res.out, "")
 			}
 		}
-	})}
+	}))
 	go func() { _ = srv.Serve(ln) }()
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -396,6 +396,15 @@ func loginViaBrowser(ctx context.Context, addr, account string, req loginRequest
 	return nil
 }
 
+// newCallbackServer is the loopback server the browser sign-in redirects to.
+// ReadHeaderTimeout is the only bound that is safe here: any local process can
+// connect to the port and send nothing, which would otherwise hold a connection
+// open for as long as the sign-in runs. There is deliberately no write or total
+// timeout: the handler spends up to 30s exchanging the code before it answers.
+func newCallbackServer(h http.Handler) *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+}
+
 // revokeIssued revokes a token that is not going to be kept, and returns why,
 // along with whether the revocation worked. A token nobody holds is still a
 // live credential until it is revoked.
@@ -444,7 +453,7 @@ func loginWithToken(ctx context.Context, addr, account string) error {
 		return fmt.Errorf("no token read from stdin")
 	}
 
-	client := controlclient.New(addr, controlclient.WithToken(token))
+	client := controlclient.New(addr, controlclient.WithToken(token), controlclient.WithUserAgent(cliUserAgent()))
 	acc, err := client.Account(ctx, account)
 	if err != nil {
 		return fmt.Errorf("that token does not work for account %q: %w", account, err)
@@ -468,7 +477,7 @@ func authStatus(ctx context.Context, addr string) error {
 		return nil
 	}
 
-	client := controlclient.New(addr, controlclient.WithToken(login.Token))
+	client := controlclient.New(addr, controlclient.WithToken(login.Token), controlclient.WithUserAgent(cliUserAgent()))
 	acc, err := client.Account(ctx, login.Account)
 	if err != nil {
 		// Say which it is. "Signed in" next to a token qooq Cloud has

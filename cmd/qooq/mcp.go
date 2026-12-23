@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -325,7 +326,40 @@ func valuesViaFiles(vals map[string]any) ([]string, func(), error) {
 // that is where a build log says why it failed.
 const maxToolOutput = 48 << 10
 
+// refuseFlagLike rejects any string argument that starts with "-", and any
+// secret/input name that does. Tool arguments become qooq argv, where a name
+// like "--force" or "-n" would be parsed as a flag instead of the value the
+// agent meant. No service, namespace, account or path qooq accepts begins with
+// "-", so refusing loses nothing; secret and input *values* are exempt because
+// they travel through files, never argv.
+func refuseFlagLike(a mcpArgs) error {
+	keys := make([]string, 0, len(a))
+	for k := range a {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		switch v := a[k].(type) {
+		case string:
+			if strings.HasPrefix(v, "-") {
+				return fmt.Errorf("%q must not start with \"-\" (got %q): it would be read as a command-line flag", k, v)
+			}
+		case map[string]any:
+			// "values": the entry names become NAME=@file argv words.
+			for name := range v {
+				if strings.HasPrefix(name, "-") {
+					return fmt.Errorf("%q has an entry named %q: names must not start with \"-\"", k, name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func runTool(ctx context.Context, self string, t mcpTool, a mcpArgs) (string, bool) {
+	if err := refuseFlagLike(a); err != nil {
+		return err.Error(), true
+	}
 	if t.run != nil {
 		timeout := t.timeout
 		if timeout == 0 {

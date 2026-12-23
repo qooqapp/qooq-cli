@@ -50,14 +50,26 @@ func projectCmd() *cobra.Command {
 	pf.StringVar(&tokenFile, "token-file", "", "qooq Cloud API token read from this file (\"-\" = stdin; mode 600); wins over QOOQ_CONTROL_TOKEN")
 	pf.StringVar(&o.account, "account", "", "account slug (default: $QOOQ_ACCOUNT when QOOQ_CONTROL_TOKEN is set, else the account you signed in with)")
 	pf.StringVarP(&o.output, "output", "o", "table", "output format: table|json")
+	cmd.AddCommand(
+		projectLsCmd(&o), projectCreateCmd(&o), projectGetCmd(&o), projectDeployCmd(&o),
+		projectLogsCmd(&o), projectRmCmd(&o), projectRollbackCmd(&o), projectInputCmd(&o),
+		projectStopCmd(&o), projectStartCmd(&o), projectPauseCmd(&o), projectResumeCmd(&o),
+	)
+	return cmd
+}
 
-	// Each command gets its own namespace variable: when ls and create shared
-	// one, registering create's flag wrote its default ("default") into it,
-	// and ls silently listed only the default namespace.
+// projectNSFlag adds the -n/--namespace flag the commands that act on one
+// existing service share. Each command passes its own variable.
+func projectNSFlag(c *cobra.Command, ns *string) {
+	c.Flags().StringVarP(ns, "namespace", "n", "", "namespace (optional when the name is unique)")
+}
+
+// projectLsCmd is `qooq project ls`. Each command gets its own namespace
+// variable: when ls and create shared one, registering create's flag wrote
+// its default ("default") into it, and ls silently listed only the default
+// namespace.
+func projectLsCmd(o *projectOpts) *cobra.Command {
 	var lsNS string
-	var wait bool
-	var timeout time.Duration
-
 	ls := &cobra.Command{
 		Use: "ls", Short: "List services", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -83,7 +95,13 @@ func projectCmd() *cobra.Command {
 		},
 	}
 	ls.Flags().StringVarP(&lsNS, "namespace", "n", "", "only this namespace")
+	return ls
+}
 
+// projectCreateCmd is `qooq project create`.
+func projectCreateCmd(o *projectOpts) *cobra.Command {
+	var wait bool
+	var timeout time.Duration
 	var repo, branch, image, registryAuth, authToken, createNS string
 	var port int
 	create := &cobra.Command{
@@ -138,12 +156,12 @@ func projectCmd() *cobra.Command {
 	create.Flags().StringVar(&registryAuth, "registry-auth", "", "user:pass for a private registry (image services), or @file / - (stdin)")
 	create.Flags().BoolVar(&wait, "wait", false, "wait until the deploy finishes")
 	create.Flags().DurationVar(&timeout, "timeout", 15*time.Minute, "how long --wait waits")
+	return create
+}
 
+// projectGetCmd is `qooq project get`.
+func projectGetCmd(o *projectOpts) *cobra.Command {
 	var gns string
-	nsFlag := func(c *cobra.Command) {
-		c.Flags().StringVarP(&gns, "namespace", "n", "", "namespace (optional when the name is unique)")
-	}
-
 	get := &cobra.Command{
 		Use: "get NAME", Short: "Show one service in full", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -161,8 +179,13 @@ func projectCmd() *cobra.Command {
 			return writeDetail(cmd.OutOrStdout(), p)
 		},
 	}
-	nsFlag(get)
+	projectNSFlag(get, &gns)
+	return get
+}
 
+// projectDeployCmd is `qooq project deploy`.
+func projectDeployCmd(o *projectOpts) *cobra.Command {
+	var gns string
 	var dwait bool
 	var dtimeout time.Duration
 	var dimage string
@@ -217,11 +240,16 @@ non-zero with the reason.`,
 			return o.waitAndReport(cmd, c, acct, base, dtimeout)
 		},
 	}
-	nsFlag(deploy)
+	projectNSFlag(deploy, &gns)
 	deploy.Flags().BoolVar(&dwait, "wait", false, "wait until the deploy finishes")
 	deploy.Flags().StringVar(&dimage, "image", "", "deploy this image now (synchronous; --wait is not needed)")
 	deploy.Flags().DurationVar(&dtimeout, "timeout", 15*time.Minute, "how long --wait waits")
+	return deploy
+}
 
+// projectLogsCmd is `qooq project logs`.
+func projectLogsCmd(o *projectOpts) *cobra.Command {
+	var gns string
 	// logs is what the app prints, like docker logs; --build is the last
 	// build's output, which is what this command used to show — and the only
 	// output an account could see at all.
@@ -267,11 +295,16 @@ non-zero with the reason.`,
 			return err
 		},
 	}
-	nsFlag(logs)
+	projectNSFlag(logs, &gns)
 	logs.Flags().BoolVar(&buildLog, "build", false, "print the last build's output instead")
 	logs.Flags().BoolVarP(&follow, "follow", "f", false, "keep printing new lines until Ctrl-C")
 	logs.Flags().IntVar(&tail, "tail", 200, "how many of the most recent lines (at most 5000)")
+	return logs
+}
 
+// projectRmCmd is `qooq project rm`.
+func projectRmCmd(o *projectOpts) *cobra.Command {
+	var gns string
 	var yes bool
 	rm := &cobra.Command{
 		Use: "rm NAME", Short: "Delete a service and stop what it runs", Args: cobra.ExactArgs(1),
@@ -294,9 +327,14 @@ non-zero with the reason.`,
 			return nil
 		},
 	}
-	nsFlag(rm)
+	projectNSFlag(rm, &gns)
 	rm.Flags().BoolVar(&yes, "yes", false, "confirm the deletion")
+	return rm
+}
 
+// projectRollbackCmd is `qooq project rollback`.
+func projectRollbackCmd(o *projectOpts) *cobra.Command {
+	var gns string
 	// No confirmation: it is undone by running it again (it goes forward), and
 	// an agent asked to "roll back" should not have to know a flag for it.
 	rollback := &cobra.Command{
@@ -324,8 +362,13 @@ non-zero with the reason.`,
 			return nil
 		},
 	}
-	nsFlag(rollback)
+	projectNSFlag(rollback, &gns)
+	return rollback
+}
 
+// projectInputCmd is `qooq project input`.
+func projectInputCmd(o *projectOpts) *cobra.Command {
+	var gns string
 	input := &cobra.Command{
 		Use:   "input NAME [KEY=VALUE ...]",
 		Short: "Show or supply the values qooq.yaml's inputs: asks for (setting them redeploys)",
@@ -366,50 +409,65 @@ nothing after it clears that input. A secret's value is never shown back.`,
 			return nil
 		},
 	}
-	nsFlag(input)
+	projectNSFlag(input, &gns)
+	return input
+}
 
-	// Four verbs, not two toggles, for the same reason as the console:
-	// stopping the service and stopping deploys are different decisions,
-	// and each needs its one sentence about what it does not do.
-	verb := func(use, short, done, note string, do func(*controlclient.Client, context.Context, string, string, string) error) *cobra.Command {
-		c := &cobra.Command{
-			Use: use + " NAME", Short: short, Args: cobra.ExactArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, acct, err := o.connect(cmd.Context())
-				if err != nil {
-					return err
-				}
-				p, err := o.find(cmd.Context(), cl, acct, gns, args[0])
-				if err != nil {
-					return err
-				}
-				if err := do(cl, cmd.Context(), acct, p.Namespace, p.Name); err != nil {
-					return o.explain(err)
-				}
-				if o.output == "json" {
-					return writeJSON(cmd.OutOrStdout(), map[string]string{"namespace": p.Namespace, "name": p.Name, "done": use})
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "%s/%s: %s\n", p.Namespace, p.Name, done)
-				if note != "" {
-					fmt.Fprintln(cmd.ErrOrStderr(), note)
-				}
-				return nil
-			},
-		}
-		nsFlag(c)
-		return c
+// Four verbs, not two toggles, for the same reason as the console:
+// stopping the service and stopping deploys are different decisions,
+// and each needs its one sentence about what it does not do.
+func projectVerbCmd(o *projectOpts, use, short, done, note string, do func(*controlclient.Client, context.Context, string, string, string) error) *cobra.Command {
+	var gns string
+	c := &cobra.Command{
+		Use: use + " NAME", Short: short, Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cl, acct, err := o.connect(cmd.Context())
+			if err != nil {
+				return err
+			}
+			p, err := o.find(cmd.Context(), cl, acct, gns, args[0])
+			if err != nil {
+				return err
+			}
+			if err := do(cl, cmd.Context(), acct, p.Namespace, p.Name); err != nil {
+				return o.explain(err)
+			}
+			if o.output == "json" {
+				return writeJSON(cmd.OutOrStdout(), map[string]string{"namespace": p.Namespace, "name": p.Name, "done": use})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s/%s: %s\n", p.Namespace, p.Name, done)
+			if note != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), note)
+			}
+			return nil
+		},
 	}
-	stop := verb("stop", "Stop the running service (the project and its settings stay)", "stopped",
+	projectNSFlag(c, &gns)
+	return c
+}
+
+// projectStopCmd is `qooq project stop`.
+func projectStopCmd(o *projectOpts) *cobra.Command {
+	return projectVerbCmd(o, "stop", "Stop the running service (the project and its settings stay)", "stopped",
 		"automatic deploys are still on: the next push starts it again. To keep it stopped, also run `qooq project pause`.",
 		(*controlclient.Client).StopProject)
-	start := verb("start", "Start a stopped service again", "started", "", (*controlclient.Client).StartProject)
-	pause := verb("pause", "Stop deploying new pushes (what runs keeps running)", "automatic deploys paused",
+}
+
+// projectStartCmd is `qooq project start`.
+func projectStartCmd(o *projectOpts) *cobra.Command {
+	return projectVerbCmd(o, "start", "Start a stopped service again", "started", "", (*controlclient.Client).StartProject)
+}
+
+// projectPauseCmd is `qooq project pause`.
+func projectPauseCmd(o *projectOpts) *cobra.Command {
+	return projectVerbCmd(o, "pause", "Stop deploying new pushes (what runs keeps running)", "automatic deploys paused",
 		"`qooq project deploy` still deploys when asked; `qooq project resume` turns automatic deploys back on.",
 		(*controlclient.Client).PauseProject)
-	resume := verb("resume", "Deploy new pushes again", "automatic deploys resumed", "", (*controlclient.Client).ResumeProject)
+}
 
-	cmd.AddCommand(ls, create, get, deploy, logs, rm, rollback, input, stop, start, pause, resume)
-	return cmd
+// projectResumeCmd is `qooq project resume`.
+func projectResumeCmd(o *projectOpts) *cobra.Command {
+	return projectVerbCmd(o, "resume", "Deploy new pushes again", "automatic deploys resumed", "", (*controlclient.Client).ResumeProject)
 }
 
 // --- connection ---

@@ -223,14 +223,17 @@ func configChangedSinceStart(home string, daemons []daemon) bool {
 func pidFile(home string, d daemon) string { return filepath.Join(home, d.name+".pid") }
 func logFile(home string, d daemon) string { return filepath.Join(home, d.name+".log") }
 
+// upFlags are the `qooq up` flags.
+type upFlags struct {
+	noWatcher     bool
+	ingress       bool
+	ingressTLS    bool
+	ingressIssuer string
+	extra         []string
+}
+
 func upCmd() *cobra.Command {
-	var (
-		noWatcher     bool
-		ingress       bool
-		ingressTLS    bool
-		ingressIssuer string
-		extra         []string
-	)
+	var f upFlags
 	cmd := &cobra.Command{
 		Use:   "up",
 		Short: "Start qooqd and qooq-watcher in the background",
@@ -243,180 +246,240 @@ Already-running daemons are left alone, so it is safe to run repeatedly.
 This runs them as ordinary processes. ` + "`qooq compose`" + ` does the same job with
 containers instead, but needs the compose files from the qooq repository.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			home, err := qooqHome()
+			s, err := newUpRun(cmd)
 			if err != nil {
 				return err
 			}
-			if err := os.MkdirAll(home, 0o755); err != nil {
-				return fmt.Errorf("create %s: %w", home, err)
-			}
-
-			started := time.Now()
-			cfg, err := loadLocalConfig(home)
-			if err != nil {
+			s.planIngress(f.ingress)
+			s.planDaemons(&f)
+			if err := s.startDaemons(); err != nil {
 				return err
 			}
-			problem := cfg.outputProblem()
-			if problem != "" {
-				fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+problem)
-			}
-			u, simple := newTermUI(cmd, problem)
-			// The detailed form writes to out as it goes; the minimal form
-			// says it with rows and one-line "!" warnings instead.
-			out := cmd.OutOrStdout()
-			var warns []string
-			warn := func(short, full string) {
-				if simple {
-					warns = append(warns, short)
-				} else {
-					fmt.Fprint(out, full)
-				}
-			}
-			port := cfg.ingressPort()
-			if ingress && port == 0 {
-				port = defaultIngressPort
-			}
-			// Settings only reach a daemon this run starts; one already
-			// running keeps the flags it was started with.
-			alreadyUp := daemonHealthyFn(qooqdDaemon(nil))
-			if port > 0 && !alreadyUp && ingressPortBusyFn(cfg, port) {
-				warn(fmt.Sprintf("port %d is in use by another program, so apps are reached at IP:port (change it: qooq config set ingress.port 8080)", port),
-					fmt.Sprintf("note: port %d is in use by another program, so apps are reached at IP:port this time.\n"+
-						"      to use <name>.localhost, pick a free port: qooq config set ingress.port 8080\n", port))
-				port = 0
-			} else if port > 0 && !alreadyUp && rootlessCannotPublishFn(cfg, port) {
-				warn(fmt.Sprintf("the container engine is rootless and cannot publish port %d, so apps are reached at IP:port (pick 1024 or up: qooq config set ingress.port 8080)", port),
-					fmt.Sprintf("note: the container engine runs rootless and cannot publish port %d, so apps are reached at IP:port this time.\n"+
-						"      to use <name>.localhost, pick a port from 1024 up: qooq config set ingress.port 8080\n"+
-						"      (or let unprivileged programs use it: sudo sysctl net.ipv4.ip_unprivileged_port_start=%d)\n", port, port))
-				port = 0
-			}
-			// The settings first, the caller's --qooqd-arg after: for a flag
-			// given twice the last value wins.
-			extra = append(cfg.qooqdArgs(port), extra...)
-			if port > 0 && ingressTLS {
-				extra = append(extra, "-ingress-tls")
-				if ingressIssuer != "" {
-					extra = append(extra, "-ingress-tls-issuer", ingressIssuer)
-				}
-			}
-
-			daemons := []daemon{qooqdDaemon(extra)}
-			if !noWatcher {
-				daemons = append(daemons, watcherDaemon())
-			}
-			allRunning := alreadyUp
-			for _, d := range daemons[1:] {
-				allRunning = allRunning && daemonHealthyFn(d)
-			}
-
-			// Checked before starting anything: docker being down is the most
-			// common reason for this to fail, and it is not something qooq can
-			// fix. Failing here with the real reason beats a daemon that
-			// starts, cannot reach docker, and exits a second later.
-			dockerEndpoint, err := checkDockerFn()
-			if err != nil {
-				return err
-			}
-			var sharedEnv []string
-			if dockerEndpoint != "" {
-				sharedEnv = append(sharedEnv, "DOCKER_HOST="+dockerEndpoint)
-			}
-			if simple && !allRunning {
-				name := containerCLI()
-				if name == "" {
-					name = "docker"
-				}
-				u.markLine("ok", name+" running")
-			}
-
-			var unauthenticated bool
-			for _, d := range daemons {
-				var progress io.Writer = out
-				if simple {
-					progress = nil
-				}
-				wasRunning, err := startDaemonFn(home, d, sharedEnv, progress)
-				if err != nil {
-					return err
-				}
-				if simple && !allRunning {
-					if wasRunning {
-						u.markLine("ok", d.name+" running")
-					} else {
-						u.markLine("ok", d.name+" started")
-					}
-				}
-				if wasRunning && openWithoutTokenFn(d) {
-					unauthenticated = true
-				}
-			}
-			if unauthenticated {
-				// Started by a qooq from before the local token: it still
-				// answers anyone on this machine, containers included.
-				hint := authRestartHint(daemons)
-				warn("the running qooq has no API token (started by an older version); turn authentication on with: "+hint,
-					"\nnote: the running qooq has no API token (started by an older version); turn authentication on with: "+hint+"\n")
-			}
-
-			if simple {
-				// A setting changed since the daemons started is a change the
-				// person expects to take effect, whether they gave it as a
-				// flag on this command line or edited the config file by hand;
-				// neither is re-read into a daemon that is already up.
-				asked := false
-				for _, f := range []string{"ingress", "ingress-tls", "ingress-tls-issuer", "qooqd-arg"} {
-					asked = asked || cmd.Flags().Changed(f)
-				}
-				if alreadyUp && (asked || configChangedSinceStart(home, daemons)) {
-					warns = append(warns, "qooq was already running with the settings it started with; changed ones apply after: qooq down && qooq up")
-				}
-				// The default is the one a newcomer does not know they chose.
-				if cfg.access() == accessLAN {
-					warns = append(warns, "apps are reachable from other devices on your network — local only: qooq config set access local")
-				}
-				if allRunning {
-					u.markLine("ok", "qooq is already running")
-				}
-				for _, w := range warns {
-					u.markLine("warn", w)
-				}
-				u.println("")
-				if !allRunning {
-					u.println("qooq is ready (" + elapsed(time.Since(started)) + ")")
-				}
-				u.println("next: qooq deploy .")
+			if s.simple {
+				s.finishSimple()
 				return nil
 			}
-
-			if alreadyUp {
-				fmt.Fprintln(out, "\nqooq was already running with the settings it started with; changed ones apply after: qooq down && qooq up")
-			} else {
-				if port > 0 {
-					fmt.Fprintf(out, "\nurls:   %s   (port: qooq config set ingress.port <n>)\n", ingressURLExample(port))
-				} else {
-					fmt.Fprintln(out, "\nurls:   http://<this machine's IP>:<port>   (names instead: qooq config set ingress.port 80)")
-				}
-				fmt.Fprintf(out, "access: %s\n", describeAccess(cfg))
-			}
-			fmt.Fprintf(out, "\nstate:  %s\n", home)
-			fmt.Fprintf(out, "logs:   %s\n", filepath.Join(home, "<daemon>.log"))
-			// The next things a new user actually does: deploy something, hand
-			// it to their AI, and not have to run this again after a reboot.
-			fmt.Fprintln(out, "\nnext:   qooq deploy .                     # deploy the project in this folder")
-			fmt.Fprintln(out, "        qooq skill install qooq-deploy    # let your AI agent deploy (--agent codex|cursor)")
-			fmt.Fprintln(out, "        qooq service install              # start qooq automatically at login")
-			fmt.Fprintln(out, "        qooq watch ls                     # what is deployed")
+			s.finishDetailed()
 			return nil
 		},
 	}
 	addVerboseFlag(cmd)
-	cmd.Flags().BoolVar(&noWatcher, "no-watcher", false, "start only qooqd, without the GitOps watcher")
-	cmd.Flags().BoolVar(&ingress, "ingress", false, "give apps <name>.localhost addresses even when `qooq config` has ingress.port 0 (it is on by default)")
-	cmd.Flags().BoolVar(&ingressTLS, "ingress-tls", false, "with --ingress, serve HTTPS (see --ingress-tls-issuer for which certificates)")
-	cmd.Flags().StringVar(&ingressIssuer, "ingress-tls-issuer", "", `who signs the certificates: "acme" (a public CA — needs a real domain pointing here and reachable 443) or "internal" (Caddy own CA, which is what makes HTTPS work locally, at the cost of trusting its root). Default is qooqd own, currently acme`)
-	cmd.Flags().StringArrayVar(&extra, "qooqd-arg", nil, "extra argument to pass through to qooqd (repeatable)")
+	cmd.Flags().BoolVar(&f.noWatcher, "no-watcher", false, "start only qooqd, without the GitOps watcher")
+	cmd.Flags().BoolVar(&f.ingress, "ingress", false, "give apps <name>.localhost addresses even when `qooq config` has ingress.port 0 (it is on by default)")
+	cmd.Flags().BoolVar(&f.ingressTLS, "ingress-tls", false, "with --ingress, serve HTTPS (see --ingress-tls-issuer for which certificates)")
+	cmd.Flags().StringVar(&f.ingressIssuer, "ingress-tls-issuer", "", `who signs the certificates: "acme" (a public CA — needs a real domain pointing here and reachable 443) or "internal" (Caddy own CA, which is what makes HTTPS work locally, at the cost of trusting its root). Default is qooqd own, currently acme`)
+	cmd.Flags().StringArrayVar(&f.extra, "qooqd-arg", nil, "extra argument to pass through to qooqd (repeatable)")
 	return cmd
+}
+
+// upRun is the state one `qooq up` run carries from phase to phase.
+type upRun struct {
+	cmd     *cobra.Command
+	home    string
+	started time.Time
+	cfg     localConfig
+	u       *deployUI
+	simple  bool
+	out     io.Writer
+	warns   []string
+
+	port       int
+	alreadyUp  bool
+	daemons    []daemon
+	allRunning bool
+	sharedEnv  []string
+}
+
+// newUpRun resolves the state directory, loads the config and picks the
+// output form.
+func newUpRun(cmd *cobra.Command) (*upRun, error) {
+	home, err := qooqHome()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", home, err)
+	}
+
+	started := time.Now()
+	cfg, err := loadLocalConfig(home)
+	if err != nil {
+		return nil, err
+	}
+	problem := cfg.outputProblem()
+	if problem != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+problem)
+	}
+	u, simple := newTermUI(cmd, problem)
+	// The detailed form writes to out as it goes; the minimal form
+	// says it with rows and one-line "!" warnings instead.
+	return &upRun{cmd: cmd, home: home, started: started, cfg: cfg, u: u, simple: simple, out: cmd.OutOrStdout()}, nil
+}
+
+// warn reports a note: queued as a one-line row in the minimal form, printed
+// in full in the detailed one.
+func (s *upRun) warn(short, full string) {
+	if s.simple {
+		s.warns = append(s.warns, short)
+	} else {
+		fmt.Fprint(s.out, full)
+	}
+}
+
+// planIngress decides the ingress port, dropping it (with a note) when the
+// host cannot serve it.
+func (s *upRun) planIngress(ingress bool) {
+	cfg := s.cfg
+	port := cfg.ingressPort()
+	if ingress && port == 0 {
+		port = defaultIngressPort
+	}
+	// Settings only reach a daemon this run starts; one already
+	// running keeps the flags it was started with.
+	s.alreadyUp = daemonHealthyFn(qooqdDaemon(nil))
+	alreadyUp := s.alreadyUp
+	if port > 0 && !alreadyUp && ingressPortBusyFn(cfg, port) {
+		s.warn(fmt.Sprintf("port %d is in use by another program, so apps are reached at IP:port (change it: qooq config set ingress.port 8080)", port),
+			fmt.Sprintf("note: port %d is in use by another program, so apps are reached at IP:port this time.\n"+
+				"      to use <name>.localhost, pick a free port: qooq config set ingress.port 8080\n", port))
+		port = 0
+	} else if port > 0 && !alreadyUp && rootlessCannotPublishFn(cfg, port) {
+		s.warn(fmt.Sprintf("the container engine is rootless and cannot publish port %d, so apps are reached at IP:port (pick 1024 or up: qooq config set ingress.port 8080)", port),
+			fmt.Sprintf("note: the container engine runs rootless and cannot publish port %d, so apps are reached at IP:port this time.\n"+
+				"      to use <name>.localhost, pick a port from 1024 up: qooq config set ingress.port 8080\n"+
+				"      (or let unprivileged programs use it: sudo sysctl net.ipv4.ip_unprivileged_port_start=%d)\n", port, port))
+		port = 0
+	}
+	s.port = port
+}
+
+// planDaemons builds the daemon list and works out whether everything is
+// already running.
+func (s *upRun) planDaemons(f *upFlags) {
+	// The settings first, the caller's --qooqd-arg after: for a flag
+	// given twice the last value wins.
+	extra := append(s.cfg.qooqdArgs(s.port), f.extra...)
+	if s.port > 0 && f.ingressTLS {
+		extra = append(extra, "-ingress-tls")
+		if f.ingressIssuer != "" {
+			extra = append(extra, "-ingress-tls-issuer", f.ingressIssuer)
+		}
+	}
+
+	s.daemons = []daemon{qooqdDaemon(extra)}
+	if !f.noWatcher {
+		s.daemons = append(s.daemons, watcherDaemon())
+	}
+	s.allRunning = s.alreadyUp
+	for _, d := range s.daemons[1:] {
+		s.allRunning = s.allRunning && daemonHealthyFn(d)
+	}
+}
+
+// startDaemons checks the container engine, then starts each daemon.
+func (s *upRun) startDaemons() error {
+	// Checked before starting anything: docker being down is the most
+	// common reason for this to fail, and it is not something qooq can
+	// fix. Failing here with the real reason beats a daemon that
+	// starts, cannot reach docker, and exits a second later.
+	dockerEndpoint, err := checkDockerFn()
+	if err != nil {
+		return err
+	}
+	if dockerEndpoint != "" {
+		s.sharedEnv = append(s.sharedEnv, "DOCKER_HOST="+dockerEndpoint)
+	}
+	if s.simple && !s.allRunning {
+		name := containerCLI()
+		if name == "" {
+			name = "docker"
+		}
+		s.u.markLine("ok", name+" running")
+	}
+
+	var unauthenticated bool
+	for _, d := range s.daemons {
+		var progress io.Writer = s.out
+		if s.simple {
+			progress = nil
+		}
+		wasRunning, err := startDaemonFn(s.home, d, s.sharedEnv, progress)
+		if err != nil {
+			return err
+		}
+		if s.simple && !s.allRunning {
+			if wasRunning {
+				s.u.markLine("ok", d.name+" running")
+			} else {
+				s.u.markLine("ok", d.name+" started")
+			}
+		}
+		if wasRunning && openWithoutTokenFn(d) {
+			unauthenticated = true
+		}
+	}
+	if unauthenticated {
+		// Started by a qooq from before the local token: it still
+		// answers anyone on this machine, containers included.
+		hint := authRestartHint(s.daemons)
+		s.warn("the running qooq has no API token (started by an older version); turn authentication on with: "+hint,
+			"\nnote: the running qooq has no API token (started by an older version); turn authentication on with: "+hint+"\n")
+	}
+	return nil
+}
+
+// finishSimple prints the minimal-form summary.
+func (s *upRun) finishSimple() {
+	u := s.u
+	// A setting changed since the daemons started is a change the
+	// person expects to take effect, whether they gave it as a
+	// flag on this command line or edited the config file by hand;
+	// neither is re-read into a daemon that is already up.
+	asked := false
+	for _, f := range []string{"ingress", "ingress-tls", "ingress-tls-issuer", "qooqd-arg"} {
+		asked = asked || s.cmd.Flags().Changed(f)
+	}
+	if s.alreadyUp && (asked || configChangedSinceStart(s.home, s.daemons)) {
+		s.warns = append(s.warns, "qooq was already running with the settings it started with; changed ones apply after: qooq down && qooq up")
+	}
+	// The default is the one a newcomer does not know they chose.
+	if s.cfg.access() == accessLAN {
+		s.warns = append(s.warns, "apps are reachable from other devices on your network — local only: qooq config set access local")
+	}
+	if s.allRunning {
+		u.markLine("ok", "qooq is already running")
+	}
+	for _, w := range s.warns {
+		u.markLine("warn", w)
+	}
+	u.println("")
+	if !s.allRunning {
+		u.println("qooq is ready (" + elapsed(time.Since(s.started)) + ")")
+	}
+	u.println("next: qooq deploy .")
+}
+
+// finishDetailed prints the detailed-form summary.
+func (s *upRun) finishDetailed() {
+	out := s.out
+	if s.alreadyUp {
+		fmt.Fprintln(out, "\nqooq was already running with the settings it started with; changed ones apply after: qooq down && qooq up")
+	} else {
+		if s.port > 0 {
+			fmt.Fprintf(out, "\nurls:   %s   (port: qooq config set ingress.port <n>)\n", ingressURLExample(s.port))
+		} else {
+			fmt.Fprintln(out, "\nurls:   http://<this machine's IP>:<port>   (names instead: qooq config set ingress.port 80)")
+		}
+		fmt.Fprintf(out, "access: %s\n", describeAccess(s.cfg))
+	}
+	fmt.Fprintf(out, "\nstate:  %s\n", s.home)
+	fmt.Fprintf(out, "logs:   %s\n", filepath.Join(s.home, "<daemon>.log"))
+	// The next things a new user actually does: deploy something, hand
+	// it to their AI, and not have to run this again after a reboot.
+	fmt.Fprintln(out, "\nnext:   qooq deploy .                     # deploy the project in this folder")
+	fmt.Fprintln(out, "        qooq skill install qooq-deploy    # let your AI agent deploy (--agent codex|cursor)")
+	fmt.Fprintln(out, "        qooq service install              # start qooq automatically at login")
+	fmt.Fprintln(out, "        qooq watch ls                     # what is deployed")
 }
 
 // checkDocker reports whether the container engine (docker, or podman when

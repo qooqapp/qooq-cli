@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,7 +88,12 @@ func initCmd() *cobra.Command {
 				_, err := cmd.OutOrStdout().Write(data)
 				return err
 			}
-			if err := os.WriteFile(out, data, 0o644); err != nil {
+			// Atomic and symlink-refusing: a qooq.yaml that is a link would
+			// otherwise send this write wherever the link points. 0644 as before.
+			if err := writeFileAtomic(out, 0o644, func(w io.Writer) error {
+				_, err := w.Write(data)
+				return err
+			}); err != nil {
 				return err
 			}
 
