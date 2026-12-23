@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,7 +19,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -86,12 +90,19 @@ func authCmd() *cobra.Command {
 
 	var addr, account string
 	var withToken bool
+	var preset, actions, expiresIn string
+	var scopes []string
 
 	login := &cobra.Command{
 		Use:   "login",
 		Short: "Sign in through your browser",
 		Long: "Opens a page where you pick Google, GitHub or whichever provider\n" +
 			"qooq Cloud offers, and stores the token it issues.\n\n" +
+			"The token gets the least it needs unless you ask for more: with no\n" +
+			"flags it is deployer over the whole account for 90 days, which can\n" +
+			"deploy, roll back, stop and start, but not remove a service.\n" +
+			"  qooq auth login --preset admin                  full permissions\n" +
+			"  qooq auth login --scope 'project:prod/*' --expires-in 30d\n\n" +
 			"On a machine with no browser — a server over SSH, a container —\n" +
 			"use --with-token and paste a token from the console instead.\n\n" +
 			"An agent or a CI job need not sign in at all: set QOOQ_CONTROL_TOKEN\n" +
@@ -103,15 +114,28 @@ func authCmd() *cobra.Command {
 			"Later commands use the address you last signed in to.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			f := cmd.Flags()
+			req, err := parseLoginRequest(preset, f.Changed("preset"), actions, f.Changed("actions"),
+				scopes, expiresIn, f.Changed("expires-in"))
+			if err != nil {
+				return err
+			}
 			if withToken {
+				if req.asked {
+					return fmt.Errorf("--preset, --actions, --scope and --expires-in choose what a browser sign-in issues; a pasted token (--with-token) already is whatever it is")
+				}
 				return loginWithToken(cmd.Context(), storedControlAddr(addr), account)
 			}
-			return loginViaBrowser(cmd.Context(), storedControlAddr(addr), account)
+			return loginViaBrowser(cmd.Context(), storedControlAddr(addr), account, req)
 		},
 	}
 	login.Flags().StringVar(&addr, "control-addr", "", strings.ReplaceAll(controlAddrHelp, " when $QOOQ_CONTROL_TOKEN is set", " never from $QOOQ_CONTROL_TOKEN here"))
 	login.Flags().StringVar(&account, "account", "", "account to issue the token for (default: your personal account)")
 	login.Flags().BoolVar(&withToken, "with-token", false, "read a token from stdin instead of opening a browser (needs --account)")
+	login.Flags().StringVar(&preset, "preset", "", "what the token may do: viewer, deployer or admin (default deployer)")
+	login.Flags().StringVar(&actions, "actions", "", "exact actions instead of a preset, comma-separated (e.g. project.read,project.deploy)")
+	login.Flags().StringArrayVar(&scopes, "scope", nil, "where it may do it: account, namespace:<ns> or project:<ns>/<name>, * for a whole part (repeatable; default account)")
+	login.Flags().StringVar(&expiresIn, "expires-in", "", "how long it lasts: 1d to 365d, or never (default 90d)")
 	cmd.AddCommand(login)
 
 	status := &cobra.Command{
@@ -191,7 +215,7 @@ func lastLoginAddr(store authStore) (string, bool) {
 
 // --- the browser flow ---
 
-func loginViaBrowser(ctx context.Context, addr, account string) error {
+func loginViaBrowser(ctx context.Context, addr, account string, req loginRequest) error {
 	verifier, err := randomSecret()
 	if err != nil {
 		return err
@@ -209,16 +233,34 @@ func loginViaBrowser(ctx context.Context, addr, account string) error {
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	startURL := fmt.Sprintf("%s/auth/cli/start?port=%d&challenge=%s", addr, port, challenge)
+	q := url.Values{}
+	q.Set("port", strconv.Itoa(port))
+	q.Set("challenge", challenge)
 	if account != "" {
-		startURL += "&account=" + account
+		q.Set("account", account)
 	}
+	req.query(q)
+	startURL := addr + "/auth/cli/start?" + q.Encode()
 
-	results := make(chan callbackResult, 1)
+	client := controlclient.New(addr, controlclient.WithUserAgent(cliUserAgent()))
+	// Unbuffered, with gone: a handler either hands its result to a waiting
+	// caller or learns that nobody is waiting any more. A token exchanged
+	// after the caller gave up (Ctrl-C, timeout, a refusal that arrived
+	// first) is revoked, not left live with nobody holding it.
+	results := make(chan callbackResult)
+	gone := make(chan struct{})
+	var claimed atomic.Bool
+	var inflight sync.WaitGroup
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		res := callbackResult{code: r.URL.Query().Get("code"), refused: r.URL.Query().Get("error")}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		switch {
+		case res.refused != "" && !claimed.CompareAndSwap(false, true):
+			// A sign-in is already being completed: a refusal now (any
+			// page can request this URL) does not get to end it.
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(browserPage("已經在登入中", "回到終端機看結果。")))
+			return
 		case res.refused != "":
 			w.WriteHeader(http.StatusForbidden)
 			title, note := refusalPage(res.refused, addr)
@@ -227,12 +269,43 @@ func loginViaBrowser(ctx context.Context, addr, account string) error {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(browserPage("登入沒有完成", "回到終端機再試一次。")))
 			return
-		default:
+		case !claimed.CompareAndSwap(false, true):
+			// A reload of the tab: the code is spent, and the first request
+			// already did the exchange.
 			_, _ = w.Write([]byte(browserPage("已經登入", "可以關掉這一頁，回到終端機。")))
+			return
+		default:
+			inflight.Add(1)
+			defer inflight.Done()
+			// Exchange before answering, so the tab can end on qooq Cloud's
+			// page describing this token. The check against what was asked
+			// for happens here too: a token about to be revoked gets no
+			// details page.
+			ectx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			res.out, res.err = client.ExchangeCLIToken(ectx, res.code, verifier)
+			cancel()
+			if res.err == nil && (res.out.Actions != nil || req.asked) {
+				res.mismatch = req.mismatch(res.out, time.Now())
+			}
+			switch {
+			case res.err != nil:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(browserPage("登入被拒絕", "原因寫在終端機裡。")))
+			case res.mismatch != "":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(browserPage("登入沒有完成", "qooq Cloud 發的權限跟要求的不一樣，原因寫在終端機裡。")))
+			case res.out.TokenID != "":
+				http.Redirect(w, r, addr+"/auth/cli/done?token="+url.QueryEscape(res.out.TokenID), http.StatusFound)
+			default:
+				_, _ = w.Write([]byte(browserPage("已經登入", "可以關掉這一頁，回到終端機。")))
+			}
 		}
 		select {
 		case results <- res:
-		default:
+		case <-gone:
+			if res.err == nil && res.out != nil {
+				_ = revokeIssued(addr, res.out, "")
+			}
 		}
 	})}
 	go func() { _ = srv.Serve(ln) }()
@@ -241,9 +314,20 @@ func loginViaBrowser(ctx context.Context, addr, account string) error {
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
+	// Runs before the shutdown above. An exchange still in flight is waited
+	// for, so that the process does not exit before its token is revoked.
+	defer func() {
+		close(gone)
+		finished := make(chan struct{})
+		go func() { inflight.Wait(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(40 * time.Second):
+		}
+	}()
 
 	fmt.Fprintf(os.Stderr, "在瀏覽器裡完成登入：\n  %s\n\n", startURL)
-	if err := openBrowser(startURL); err != nil {
+	if err := openBrowserFn(startURL); err != nil {
 		fmt.Fprintln(os.Stderr, "（開不了瀏覽器，請自己複製上面的網址）")
 	}
 
@@ -252,23 +336,45 @@ func loginViaBrowser(ctx context.Context, addr, account string) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var code string
+	var res callbackResult
 	select {
-	case res := <-results:
-		if res.refused != "" {
-			return refusalError(res.refused, addr)
-		}
-		code = res.code
+	case res = <-results:
 	case <-time.After(loginTimeout):
 		return fmt.Errorf("timed out after %s waiting for the browser", loginTimeout)
 	case <-ctx.Done():
 		return fmt.Errorf("cancelled")
 	}
-
-	client := controlclient.New(addr, controlclient.WithUserAgent(cliUserAgent()))
-	out, err := client.ExchangeCLIToken(context.Background(), code, verifier)
-	if err != nil {
-		return err
+	if res.refused != "" {
+		if res.refused == "permissions_exceed_role" {
+			return exceedRoleError(account)
+		}
+		return refusalError(res.refused, addr)
+	}
+	if res.err != nil {
+		var api *controlclient.APIError
+		if errors.As(res.err, &api) && api.Code == "permissions_exceed_role" {
+			return exceedRoleError(account)
+		}
+		return res.err
+	}
+	out := res.out
+	if res.mismatch != "" {
+		return revokeIssued(addr, out, fmt.Sprintf("qooq Cloud at %s did not honour the requested permissions (%s)", addr, res.mismatch))
+	}
+	if out.Actions == nil {
+		// Nothing was asked for and the server is from before scoped
+		// sign-ins: the token is almost certainly admin and never expires.
+		fmt.Fprintf(os.Stderr, "warning: qooq Cloud at %s issued a FULL-PERMISSION token that never expires "+
+			"(this server does not support scoped logins yet). Do not give it to an AI agent. "+
+			"Recommended: revoke it (%s on %s/#tokens) and sign in again once the server is upgraded.\n",
+			addr, tokenLabel(out), addr)
+		if stdinIsTerminal() {
+			fmt.Fprint(os.Stderr, "keep this token? [y/N] ")
+			answer, _ := bufio.NewReader(loginStdin).ReadString('\n')
+			if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+				return revokeIssued(addr, out, "not signed in: the full-permission token was not kept")
+			}
+		}
 	}
 	if err := saveLogin(addr, storedLogin{
 		Token: out.Token, Account: out.Account, User: out.User, SignedInAt: time.Now().UTC(),
@@ -276,9 +382,47 @@ func loginViaBrowser(ctx context.Context, addr, account string) error {
 		return err
 	}
 
-	fmt.Printf("signed in as %s -> account %s\n", out.User, out.Account)
+	printLoginSummary(os.Stdout, out, time.Now())
 	fmt.Printf("token stored in %s\n", mustAuthPath())
+	switch {
+	case out.Actions == nil:
+	case out.Preset == "admin" || holdsEveryAdminAction(out.Actions):
+		fmt.Fprintln(os.Stderr, "warning: this token has full permissions, including deleting services and data. "+
+			"Do not give it to an AI agent; for an agent use --preset deployer --scope …")
+	case !req.asked:
+		fmt.Fprintln(os.Stderr, "note: no permissions requested, so this is the least-privilege default "+
+			"(deployer, whole account, 90 days). Use --preset admin for full permissions.")
+	}
 	return nil
+}
+
+// revokeIssued revokes a token that is not going to be kept, and returns why,
+// along with whether the revocation worked. A token nobody holds is still a
+// live credential until it is revoked.
+func revokeIssued(addr string, out *controlclient.CLITokenResponse, why string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := controlclient.New(addr, controlclient.WithToken(out.Token), controlclient.WithUserAgent(cliUserAgent())).RevokeToken(ctx)
+	if err == nil {
+		return fmt.Errorf("%s. The token was revoked", why)
+	}
+	return fmt.Errorf("%s. It could not be revoked automatically: revoke %s on %s/#tokens now", why, tokenLabel(out), addr)
+}
+
+func tokenLabel(out *controlclient.CLITokenResponse) string {
+	if n := cleanField(out.Name, 80); n != "" {
+		return strconv.Quote(n)
+	}
+	return "the newest token"
+}
+
+func exceedRoleError(account string) error {
+	where := "this account"
+	if account != "" {
+		where = cleanField(account, 80)
+	}
+	return fmt.Errorf("you cannot give this token more than your own role in %s allows. "+
+		"Request less (e.g. --preset viewer or --preset deployer), or ask an admin to change your role", where)
 }
 
 // loginWithToken is the escape hatch for a machine with no browser.
@@ -425,6 +569,9 @@ func printTokenInfo(w io.Writer, info *controlclient.TokenInfo) {
 	}
 	if len(info.EffectiveActions) > 0 {
 		fmt.Fprintf(w, "  actions  %s\n", join(info.EffectiveActions))
+	}
+	if info.Preset != "" {
+		fmt.Fprintf(w, "  expires  %s\n", expiryText(info.ExpiresAt, time.Now()))
 	}
 }
 
@@ -653,7 +800,23 @@ func openBrowser(url string) error {
 type callbackResult struct {
 	code    string
 	refused string
+
+	// Filled in by the handler, which does the exchange.
+	out      *controlclient.CLITokenResponse
+	err      error
+	mismatch string
 }
+
+// Seams for tests: the browser, and the terminal asked whether to keep a
+// full-permission token.
+var (
+	openBrowserFn             = openBrowser
+	loginStdin      io.Reader = os.Stdin
+	stdinIsTerminal           = func() bool {
+		fi, err := os.Stdin.Stat()
+		return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	}
+)
 
 // refusalPage is the browser tab's wording for a refusal. The identifier comes
 // from a redirect anyone can forge, so it only selects wording written here and
@@ -665,6 +828,9 @@ func refusalPage(refused, addr string) (title, note string) {
 			`先到 <a style="color:#8ab4f8" href="` + console + `">qooq console</a> 輸入收到的推薦碼，` +
 				`再回終端機重新執行 <code>qooq auth login</code>。`
 	}
+	if refused == "invalid_permissions" {
+		return "登入被拒絕", "要求的權限不正確，原因寫在終端機裡。"
+	}
 	return "登入被拒絕", "原因寫在終端機裡。"
 }
 
@@ -673,6 +839,13 @@ func refusalError(refused, addr string) error {
 	if refused == "access_code_required" {
 		return fmt.Errorf("this account has not been activated yet: open %s/, redeem your early-access code, then run `qooq auth login` again",
 			strings.TrimRight(addr, "/"))
+	}
+	switch refused {
+	case "invalid_permissions":
+		return fmt.Errorf("qooq Cloud rejected the requested permissions. Check --preset (viewer, deployer, admin), --actions, " +
+			"--scope (account, namespace:<ns>, project:<ns>/<name>) and --expires-in (1d-365d or never)")
+	case "permissions_exceed_role":
+		return exceedRoleError("")
 	}
 	return fmt.Errorf("qooq Cloud refused this sign-in (%s)", sanitizeRefusal(refused))
 }

@@ -355,7 +355,17 @@ func explainCloud(err error, creds cloudCreds) error {
 	if !errors.As(err, &api) {
 		return maskToken(err)
 	}
+	if api.StatusCode == http.StatusForbidden && api.Code == "user_required" {
+		return errors.New("only a signed-in person can do this, in the console; no token can (user_required)")
+	}
 	if s, ok := tokenForbiddenText(api); ok {
+		// A stored login's token was chosen at sign-in, so the next step is
+		// signing in again with more; a console token is an admin's to reissue.
+		if !creds.fromEnv {
+			if h := loginForbiddenHint(api, creds.account); h != "" {
+				s += "\n" + h
+			}
+		}
 		return maskToken(errors.New(s))
 	}
 	hint := ""

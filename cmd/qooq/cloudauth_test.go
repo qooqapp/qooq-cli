@@ -128,7 +128,9 @@ func forbidden(body string) *controlclient.APIError {
 }
 
 func TestScopedTokenRefusalInPlainWords(t *testing.T) {
-	var o projectOpts
+	// A console token (QOOQ_CONTROL_TOKEN): an admin reissues it, so no
+	// sign-in hint. TestStoredLoginRefusalSuggestsSigningInAgain covers a login.
+	o := projectOpts{creds: cloudCreds{addr: "http://x", fromEnv: true}}
 	cases := []struct{ name, body, want string }{
 		{"action", `{"error":{"code":"token_forbidden","action":"project.deploy","target":"prod/api","missing":"action"}}`,
 			"this token isn't allowed to project.deploy on prod/api: ask an account admin for a token that includes project.deploy (token_forbidden)"},

@@ -191,9 +191,28 @@ Put secrets in the secret store and reference them as `${secret.NAME}` in
 
 | Command | Flags | Description |
 |---|---|---|
-| `auth login` | `--control-addr`, `--account`, `--with-token` | sign in through the browser; `--with-token` reads a token from stdin (for a machine with no browser; needs `--account`) |
+| `auth login` | `--control-addr`, `--account`, `--preset`, `--actions`, `--scope`, `--expires-in`, `--with-token` | sign in through the browser and store a token limited to what you ask for; `--with-token` reads a token from stdin (for a machine with no browser; needs `--account`) |
 | `auth status` | `--control-addr`, `--token-file`, `--account` | show who this machine is signed in as |
 | `auth logout` | `--control-addr` | forget the stored token |
+
+`qooq auth login` asks for the least privilege unless told otherwise: with no
+flags the token is **deployer over the whole account for 90 days**. It can
+deploy, roll back, stop/start, pause/resume, create services and set inputs,
+but not remove a service or delete its data. Ask for more or less when you sign in:
+
+```bash
+qooq auth login --preset admin                              # full permissions (needed for project rm)
+qooq auth login --preset viewer --expires-in 7d             # read-only, one week
+qooq auth login --scope 'project:prod/*' --expires-in 30d   # deployer, only services in prod
+qooq auth login --actions project.read,project.deploy       # exactly these actions
+```
+
+`--preset` is `viewer`, `deployer` or `admin`; `--scope` is `account`,
+`namespace:<ns>` or `project:<ns>/<name>` (`*` for a whole part; repeatable);
+`--expires-in` is `1d` to `365d`, or `never`. The CLI prints what the issued
+token can and cannot do, and refuses to keep (and revokes) a token that does not
+match what was asked for. A command the token may not run says so and names the
+`qooq auth login` flags that would allow it.
 
 Credentials are stored in `~/.qooq/auth.json` (mode 0600). An agent or CI job
 need not sign in: set `QOOQ_CONTROL_TOKEN` (and `QOOQ_ACCOUNT`), or pass
@@ -212,7 +231,7 @@ need not sign in: set `QOOQ_CONTROL_TOKEN` (and `QOOQ_ACCOUNT`), or pass
 | `project logs <name>` | `-n`, `--build`, `-f/--follow`, `--tail` | what the app writes, or the last build's output |
 | `project rollback <name>` | `-n` | put the previous version back (run again to go forward) |
 | `project input <name> [KEY=VALUE ...]` | `-n` | show or supply the values `qooq.yaml`'s `inputs:` asks for |
-| `project rm <name>` | `-n`, `--yes` | delete a service and stop what it runs |
+| `project rm <name>` | `-n`, `--yes` | delete a service and stop what it runs (needs an admin token: `qooq auth login --preset admin`) |
 | `project stop\|start\|pause\|resume <name>` | `-n` | stop or start the running service; pause or resume deploying new pushes |
 
 ```bash
