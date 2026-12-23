@@ -158,15 +158,7 @@ func (u *deployUI) plain(s string) { u.println(s) }
 // step prints a checklist row. simple is the short form's text with its dim
 // detail; title and detail are the detailed form's two columns.
 func (u *deployUI) step(mark, simple, simpleDetail, title, detail string) {
-	var m string
-	switch mark {
-	case "ok":
-		m = u.paint(ansiGreen, "✓")
-	case "fail":
-		m = u.paint(ansiRed, "✗")
-	default:
-		m = u.paint(ansiYellow, "!")
-	}
+	m := u.mark(mark)
 	if u.detailed {
 		u.println(fmt.Sprintf("  %s %-10s %s", m, title, u.dim(detail)))
 		return

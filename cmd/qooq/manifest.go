@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -26,7 +28,7 @@ func manifestCmd() *cobra.Command {
 }
 
 func manifestValidateCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "validate [file]",
 		Short: "Check a qooq.yaml for errors, without a daemon",
 		Long: "Parse and validate an app manifest locally.\n\n" +
@@ -40,6 +42,7 @@ func manifestValidateCmd() *cobra.Command {
 				path = args[0]
 			}
 
+			u, simple := newTermUI(cmd, "")
 			data, name, err := readManifest(cmd, path)
 			if err != nil {
 				return err
@@ -48,6 +51,9 @@ func manifestValidateCmd() *cobra.Command {
 			useLocalDetectors(cmd.ErrOrStderr())
 			m, err := manifest.Parse(data)
 			if err != nil {
+				if simple {
+					return failedValidation(cmd, u, name, err)
+				}
 				// The error already names the field or the yaml problem; the
 				// file name is what a caller validating several needs added.
 				return fmt.Errorf("%s: %w", name, err)
@@ -60,6 +66,9 @@ func manifestValidateCmd() *cobra.Command {
 			if path != "-" {
 				d, err := manifest.CompleteBuild(m, filepath.Dir(path), "", "", false)
 				if err != nil {
+					if simple {
+						return failedValidation(cmd, u, name, err)
+					}
 					return fmt.Errorf("%s: %w", name, err)
 				}
 				if d != nil {
@@ -67,15 +76,102 @@ func manifestValidateCmd() *cobra.Command {
 				}
 			}
 
-			fmt.Printf("%s: ok\n", name)
-			describeManifest(m)
+			if simple {
+				u.markLine("ok", name+" is valid")
+				if sum := manifestSummary(m, detected); sum != "" {
+					u.println("  " + sum)
+				}
+				warnBusyPorts(cmd, m)
+				return nil
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "%s: ok\n", name)
+			describeManifest(out, m)
 			if detected != "" {
-				fmt.Printf("  %-12s %s (no build: section, so the build above is what detection chose)\n", "detected:", detected)
+				fmt.Fprintf(out, "  %-12s %s (no build: section, so the build above is what detection chose)\n", "detected:", detected)
 			}
 			warnBusyPorts(cmd, m)
 			return nil
 		},
 	}
+	addVerboseFlag(cmd)
+	return cmd
+}
+
+// failedValidation is the minimal form of a manifest that does not pass: one
+// ✗ line per problem on stderr, then exit status 1 without the "error:" line.
+func failedValidation(cmd *cobra.Command, u *deployUI, name string, err error) error {
+	w := cmd.ErrOrStderr()
+	// u decided colour from stdout; these lines go to stderr, which may be
+	// redirected on its own.
+	color := colorAllowed(w)
+	for _, l := range shortManifestErrors(name, err.Error()) {
+		fmt.Fprintln(w, markWith("fail", color)+" "+l)
+	}
+	return exitCode(1)
+}
+
+var (
+	// knownKeysTail is the "(known keys: …)" list checkKeys appends to every
+	// unknown key; the "did you mean" hint before it is what a reader needs.
+	knownKeysTail = regexp.MustCompile(` \(known keys(?: under [^:)]*)?: [^)]*\)`)
+	// keyLine is the "(line N)" checkKeys puts after a nested unknown key.
+	keyLine = regexp.MustCompile(` \(line (\d+)\)`)
+)
+
+// shortManifestErrors turns a manifest error into the lines of the minimal
+// form, "<name> line N: <what is wrong>". pkg/manifest joins every unknown key
+// into one error with "; " and gives no structured fields, so this works from
+// the text: an error that is not made of "unknown …" pieces is kept whole.
+func shortManifestErrors(name, msg string) []string {
+	parts := strings.Split(msg, "; ")
+	for _, p := range parts {
+		if !strings.HasPrefix(p, "unknown ") {
+			parts = []string{msg}
+			break
+		}
+	}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		prefix := name
+		if strings.HasPrefix(p, "unknown ") {
+			p = knownKeysTail.ReplaceAllString(p, "")
+			if m := keyLine.FindStringSubmatch(p); m != nil {
+				p = strings.Replace(p, m[0], "", 1)
+				prefix += " line " + m[1]
+			}
+		}
+		out = append(out, prefix+": "+p)
+	}
+	return out
+}
+
+// manifestSummary is the one line under "✓ qooq.yaml is valid": app, build,
+// ports, with what the manifest does not say left out. detected is what
+// detection chose when there is no build: section.
+func manifestSummary(m *manifest.Manifest, detected string) string {
+	var parts []string
+	if m.App != "" {
+		parts = append(parts, m.App)
+	}
+	switch {
+	case m.Build.Template != "":
+		parts = append(parts, m.Build.Template)
+	case m.Build.Dockerfile != "":
+		parts = append(parts, m.Build.Dockerfile)
+	case len(m.Build.Command) > 0:
+		parts = append(parts, strings.Join(m.Build.Command, " "))
+	case detected != "":
+		parts = append(parts, detected)
+	}
+	switch len(m.Run.Ports) {
+	case 0:
+	case 1:
+		parts = append(parts, "port "+m.Run.Ports[0])
+	default:
+		parts = append(parts, "ports "+strings.Join(m.Run.Ports, ", "))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func readManifest(cmd *cobra.Command, path string) (data []byte, name string, err error) {
@@ -94,10 +190,10 @@ func readManifest(cmd *cobra.Command, path string) (data []byte, name string, er
 // describeManifest reports what the manifest asks for, so a passing check is
 // still informative: "valid" and "says what I meant" are different questions,
 // and the second one is the one a typo in a key silently gets wrong.
-func describeManifest(m *manifest.Manifest) {
+func describeManifest(w io.Writer, m *manifest.Manifest) {
 	line := func(label, value string) {
 		if value != "" {
-			fmt.Printf("  %-12s %s\n", label+":", value)
+			fmt.Fprintf(w, "  %-12s %s\n", label+":", value)
 		}
 	}
 	line("app", m.App)

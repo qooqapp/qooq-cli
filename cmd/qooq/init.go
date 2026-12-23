@@ -40,6 +40,7 @@ func initCmd() *cobra.Command {
 			"each line on.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			u, simple := newTermUI(cmd, "")
 			dir := "."
 			if len(args) == 1 {
 				dir = args[0]
@@ -90,20 +91,70 @@ func initCmd() *cobra.Command {
 				return err
 			}
 
-			fmt.Printf("wrote %s\n", out)
-			fmt.Printf("  detected: %s\n", d.Kind)
-			for _, note := range d.Notes {
-				fmt.Printf("    - %s\n", note)
+			if simple {
+				u.markLine("ok", "wrote "+relToCwd(out)+" (detected: "+describeKind(d)+")")
+				u.println("")
+				u.println("check the guesses marked in the file, then: qooq deploy " + relToCwd(abs))
+				return nil
 			}
-			fmt.Printf("\nRead it before deploying — the guesses are marked in the file.\n")
-			fmt.Printf("Then: qooq manifest validate %s\n", out)
+			w := cmd.OutOrStdout()
+			fmt.Fprintf(w, "wrote %s\n", out)
+			fmt.Fprintf(w, "  detected: %s\n", d.Kind)
+			for _, note := range d.Notes {
+				fmt.Fprintf(w, "    - %s\n", note)
+			}
+			fmt.Fprintf(w, "\nRead it before deploying — the guesses are marked in the file.\n")
+			fmt.Fprintf(w, "Then: qooq manifest validate %s\n", out)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&app, "app", "", "app name (default: the directory's name)")
 	cmd.Flags().BoolVar(&force, "force", false, "replace an existing qooq.yaml")
+	addVerboseFlag(cmd)
 	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "print the manifest instead of writing it")
 	return cmd
+}
+
+// relToCwd is path relative to the working directory when it is under it
+// ("." for the directory itself), else path unchanged.
+func relToCwd(path string) string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+	rel, err := filepath.Rel(cwd, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return rel
+}
+
+// describeKind is what init recognized, in words for someone who has not met
+// the detection kinds: "static site, served by nginx".
+func describeKind(d *manifest.Detection) string {
+	switch k := d.Kind; {
+	case k == "static":
+		return "static site, served by nginx"
+	case k == "static-frontend":
+		return "static front end"
+	case k == "dockerfile":
+		return "your Dockerfile"
+	case k == "go-react":
+		return "Go server with a React front end"
+	case k == "go":
+		return "Go app"
+	case k == "python":
+		return "Python app"
+	case k == "bun":
+		return "Bun app"
+	case k == "node":
+		return "Node app"
+	case strings.HasPrefix(k, "node-"):
+		return "Node app (" + strings.TrimPrefix(k, "node-") + ")"
+	case k == "monorepo":
+		return "monorepo"
+	}
+	return d.Kind
 }
 
 // defaultAppName is the directory's name, cleaned into something that can be a
