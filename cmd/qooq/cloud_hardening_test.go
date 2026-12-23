@@ -26,15 +26,15 @@ func TestQOOQ_ACCOUNTIgnoredForAStoredLogin(t *testing.T) {
 	if err := saveLogin("http://control.test", storedLogin{Token: "x", Account: "acme"}); err != nil {
 		t.Fatal(err)
 	}
-	c, err := resolveCloud("", "")
+	c, err := resolveCloudCtx(context.Background(), "", "")
 	if err != nil || c.account != "acme" || c.fromEnv {
 		t.Fatalf("stored login: %+v %v", c, err)
 	}
-	if c, _ := resolveCloud("", "flag"); c.account != "flag" {
+	if c, _ := resolveCloudCtx(context.Background(), "", "flag"); c.account != "flag" {
 		t.Errorf("--account ignored: %q", c.account)
 	}
 	t.Setenv(envControlToken, leak)
-	if c, _ := resolveCloud("", ""); c.account != "other" || !c.fromEnv {
+	if c, _ := resolveCloudCtx(context.Background(), "", ""); c.account != "other" || !c.fromEnv {
 		t.Errorf("env token: %+v", c)
 	}
 }

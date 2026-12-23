@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/qooqapp/qooq/pkg/controlclient"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,11 +17,13 @@ import (
 // fakeControl serves a scripted sequence of project lists: each GET of the
 // list returns the next entry (the last one repeats).
 type fakeControl struct {
-	mu       sync.Mutex
-	lists    []string
-	n        int
-	posts    []string
-	buildLog string
+	mu    sync.Mutex
+	lists []string
+	n     int
+	posts []string
+	// createBody is the last POST /projects body.
+	createBody string
+	buildLog   string
 	// logQueries records the query of each app-logs request.
 	logQueries []string
 }
@@ -43,6 +46,8 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(f.lists[i]))
 	case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/projects"):
 		f.posts = append(f.posts, r.URL.Path)
+		b, _ := io.ReadAll(r.Body)
+		f.createBody = string(b)
 		w.WriteHeader(201)
 		w.Write([]byte(`{"name":"web","namespace":"default","last_build_status":"never"}`))
 	case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/deploy"):

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -34,7 +35,8 @@ var (
 	fileCountLimit       = 50_000
 )
 
-// Directories and files left out of a directory that is not a git repository.
+// Directories and files left out of a directory that is not a git repository
+// (and, besides these, anything that looks like a secret: see looksSecret).
 // In a git repository .gitignore decides instead, which is the rule people
 // already know.
 var defaultExcludedDirs = map[string]bool{
@@ -48,6 +50,14 @@ type fileSet struct {
 	Files []string // slash-separated, relative to the directory, sorted
 	// EnvSkipped are the .env* files that were left out on purpose.
 	EnvSkipped []string
+	// SecretSkipped are the other files left out because they look like
+	// secrets (keys, certificates, tool credentials, service-account keys);
+	// only outside a git repository.
+	SecretSkipped []string
+	// SecretWarned are files that match a secret pattern but were kept,
+	// because in a git repository .gitignore decides what is sent. The person
+	// should know they are going up.
+	SecretWarned []string
 }
 
 // isEnvFile: a secrets file by convention. Anything whose basename starts with
@@ -55,6 +65,61 @@ type fileSet struct {
 // too: the rule is one a person can hold in their head.
 func isEnvFile(rel string) bool {
 	return strings.HasPrefix(filepath.Base(rel), ".env")
+}
+
+// maxSecretSniffBytes caps how much of a .json file is read to decide whether
+// it is a Google service-account key; those are about 2.4 KB.
+const maxSecretSniffBytes = 64 << 10
+
+// isSecretFileName: files whose name alone says "credential" — private keys,
+// certificate bundles, tool login files, kubeconfigs. Matched on the basename.
+func isSecretFileName(rel string) bool {
+	base := strings.ToLower(filepath.Base(rel))
+	switch base {
+	case ".npmrc", ".pypirc", ".netrc", "kubeconfig":
+		return true
+	}
+	for _, ext := range []string{".pem", ".key", ".p12", ".pfx", ".kubeconfig"} {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	for _, p := range []string{"id_rsa", "id_ed25519", "id_ecdsa"} {
+		if strings.HasPrefix(base, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isServiceAccountKey reports whether a small .json file looks like a Google
+// service-account key: both the "service_account" type and a private key.
+// Larger files are not read; a real key is a couple of kilobytes.
+func isServiceAccountKey(dir, rel string) bool {
+	if !strings.HasSuffix(strings.ToLower(rel), ".json") {
+		return false
+	}
+	p := filepath.Join(dir, filepath.FromSlash(rel))
+	if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() || fi.Size() > maxSecretSniffBytes {
+		return false
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	var k struct {
+		Type       string `json:"type"`
+		PrivateKey string `json:"private_key"`
+	}
+	if json.Unmarshal(data, &k) != nil {
+		return false
+	}
+	return k.Type == "service_account" && k.PrivateKey != ""
+}
+
+// looksSecret is the name rules plus the service-account content check.
+func looksSecret(dir, rel string) bool {
+	return isSecretFileName(rel) || isServiceAccountKey(dir, rel)
 }
 
 // gitCmd runs git in dir without the qooq Cloud credentials in its
@@ -75,7 +140,8 @@ func isGitWorkTree(dir string) bool {
 func listFiles(dir string) (*fileSet, error) {
 	var candidates []string
 	var err error
-	if isGitWorkTree(dir) {
+	inGit := isGitWorkTree(dir)
+	if inGit {
 		candidates, err = gitFiles(dir)
 	} else {
 		candidates, err = walkFiles(dir)
@@ -108,10 +174,21 @@ func listFiles(dir string) (*fileSet, error) {
 			set.EnvSkipped = append(set.EnvSkipped, rel)
 			continue
 		}
+		if looksSecret(dir, rel) {
+			if inGit {
+				// .gitignore decides in a repository; say what is going up.
+				set.SecretWarned = append(set.SecretWarned, rel)
+			} else {
+				set.SecretSkipped = append(set.SecretSkipped, rel)
+				continue
+			}
+		}
 		set.Files = append(set.Files, rel)
 	}
 	sort.Strings(set.Files)
 	sort.Strings(set.EnvSkipped)
+	sort.Strings(set.SecretSkipped)
+	sort.Strings(set.SecretWarned)
 	return set, nil
 }
 

@@ -43,7 +43,7 @@ func TestTokenFilePrecedence(t *testing.T) {
 	}
 	tf := writeTok(t, "  tok\n", 0o600)
 	useTokenFile(t, tf)
-	creds, err := resolveCloud(srv.URL, "")
+	creds, err := resolveCloudCtx(context.Background(), srv.URL, "")
 	if err != nil || creds.token != "tok" || creds.account != "acme" || !creds.fromEnv || !creds.fromFile {
 		t.Fatalf("creds %v token=%q err=%v", creds, creds.token, err)
 	}
@@ -63,10 +63,10 @@ func TestTokenFileNeedsAccount(t *testing.T) {
 	useTokenFile(t, writeTok(t, "tok", 0o600))
 	old := httptest.NewServer(http.NotFoundHandler())
 	defer old.Close()
-	if _, err := resolveCloud(old.URL, ""); !errors.Is(err, errNoAccount) {
+	if _, err := resolveCloudCtx(context.Background(), old.URL, ""); !errors.Is(err, errNoAccount) {
 		t.Fatalf("err = %v", err)
 	}
-	if c, err := resolveCloud("http://x.test", "acme"); err != nil || c.account != "acme" {
+	if c, err := resolveCloudCtx(context.Background(), "http://x.test", "acme"); err != nil || c.account != "acme" {
 		t.Fatalf("--account: %v %v", c, err)
 	}
 }
@@ -81,12 +81,12 @@ func TestTokenFileFromStdin(t *testing.T) {
 	t.Cleanup(func() { os.Stdin = old; stdinTokenOnce = sync.Once{} })
 	t.Setenv("QOOQ_HOME", t.TempDir())
 	useTokenFile(t, "-")
-	c, err := resolveCloud("http://x.test", "acme")
+	c, err := resolveCloudCtx(context.Background(), "http://x.test", "acme")
 	if err != nil || c.token != "stdin-token" {
 		t.Fatalf("%v %v", c, err)
 	}
 	// Read once: a second resolve reuses it rather than hitting EOF.
-	if c, err = resolveCloud("http://x.test", "acme"); err != nil || c.token != "stdin-token" {
+	if c, err = resolveCloudCtx(context.Background(), "http://x.test", "acme"); err != nil || c.token != "stdin-token" {
 		t.Fatalf("second: %v %v", c, err)
 	}
 }
@@ -241,7 +241,7 @@ func TestAuthStatusSkipsTokenBlockOnOldServer(t *testing.T) {
 		}
 		// And without an account the old error stays.
 		t.Setenv(envAccount, "")
-		if _, err := resolveCloud(srv.URL, ""); !errors.Is(err, errNoAccount) {
+		if _, err := resolveCloudCtx(context.Background(), srv.URL, ""); !errors.Is(err, errNoAccount) {
 			t.Errorf("%d: err = %v", code, err)
 		}
 	}
@@ -304,7 +304,7 @@ func TestResolveCloudRevokedTokenIsNotNoAccount(t *testing.T) {
 	t.Setenv("QOOQ_HOME", t.TempDir())
 	t.Setenv(envAccount, "")
 	useTokenFile(t, writeTok(t, "revoked-tok", 0o600))
-	_, err := resolveCloud(srv.URL, "")
+	_, err := resolveCloudCtx(context.Background(), srv.URL, "")
 	if err == nil || errors.Is(err, errNoAccount) || !strings.Contains(err.Error(), "not accepted") || strings.Contains(err.Error(), "revoked-tok") {
 		t.Fatalf("err = %v", err)
 	}
@@ -318,7 +318,7 @@ func TestResolveCloudUnreachableIsNotNoAccount(t *testing.T) {
 	t.Setenv("QOOQ_HOME", t.TempDir())
 	t.Setenv(envAccount, "")
 	useTokenFile(t, writeTok(t, "fake-tok", 0o600))
-	_, err := resolveCloud(url, "")
+	_, err := resolveCloudCtx(context.Background(), url, "")
 	if err == nil || errors.Is(err, errNoAccount) || strings.Contains(err.Error(), "fake-tok") {
 		t.Fatalf("err = %v", err)
 	}

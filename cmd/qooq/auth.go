@@ -560,11 +560,9 @@ func saveStore(store authStore) error {
 	}
 	// 0600, and written through a temporary file: a token half-written over an
 	// old one leaves a file that is neither credential.
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	// The temporary name is unique per call, so two logins at once cannot
+	// write into each other's file.
+	return writeSecretBytes(path, append(raw, '\n'))
 }
 
 func saveLogin(addr string, l storedLogin) error {

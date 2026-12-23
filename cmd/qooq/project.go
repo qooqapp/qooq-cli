@@ -94,6 +94,14 @@ func projectCmd() *cobra.Command {
 			if (repo == "") == (image == "") {
 				return errors.New("give exactly one of --repo or --image")
 			}
+			// Secrets stay out of the process list and shell history: @file or - (stdin).
+			var err error
+			if authToken, err = secretFlagValue(cmd.InOrStdin(), authToken); err != nil {
+				return fmt.Errorf("--auth-token: %w", err)
+			}
+			if registryAuth, err = secretFlagValue(cmd.InOrStdin(), registryAuth); err != nil {
+				return fmt.Errorf("--registry-auth: %w", err)
+			}
 			req := controlclient.CreateProjectRequest{Name: args[0], Namespace: createNS}
 			if image != "" {
 				if branch != "" || authToken != "" {
@@ -124,10 +132,10 @@ func projectCmd() *cobra.Command {
 	create.Flags().StringVarP(&createNS, "namespace", "n", "default", "namespace")
 	create.Flags().StringVar(&repo, "repo", "", "git repository URL")
 	create.Flags().StringVar(&branch, "branch", "", "branch (default: main)")
-	create.Flags().StringVar(&authToken, "auth-token", "", "token for a private repository")
+	create.Flags().StringVar(&authToken, "auth-token", "", "token for a private repository, or @file / - (stdin) to keep it off the command line")
 	create.Flags().StringVar(&image, "image", "", "image reference to run instead of building a repo")
 	create.Flags().IntVar(&port, "port", 0, "container port to publish (image services)")
-	create.Flags().StringVar(&registryAuth, "registry-auth", "", "user:pass for a private registry (image services)")
+	create.Flags().StringVar(&registryAuth, "registry-auth", "", "user:pass for a private registry (image services), or @file / - (stdin)")
 	create.Flags().BoolVar(&wait, "wait", false, "wait until the deploy finishes")
 	create.Flags().DurationVar(&timeout, "timeout", 15*time.Minute, "how long --wait waits")
 

@@ -718,7 +718,7 @@ func addCursorServer(path, self string, extra ...string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(out, '\n'), 0o644)
+	return writeConfigFile(path, append(out, '\n'))
 }
 
 // addCodexServer appends an [mcp_servers.qooq] table to Codex's config.toml.
@@ -748,5 +748,24 @@ func addCodexServer(path, self string, extra ...string) (bool, error) {
 		args = append(args, strconv.Quote(a))
 	}
 	fmt.Fprintf(&b, "[mcp_servers.qooq]\ncommand = %s\nargs = [%s]\n", strconv.Quote(self), strings.Join(args, ", "))
-	return true, os.WriteFile(path, b.Bytes(), 0o644)
+	return true, writeConfigFile(path, b.Bytes())
+}
+
+// writeConfigFile rewrites an agent's config file (Cursor's mcp.json, Codex's
+// config.toml) without ever leaving it half-written. These files often hold
+// other servers' tokens, so a new one is created 0600 and an existing one
+// keeps the mode its owner chose. A symlinked config (dotfiles managers do
+// this) is followed: the link stays a link and its target is what changes.
+func writeConfigFile(path string, data []byte) error {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	perm := os.FileMode(0o600)
+	if fi, err := os.Stat(path); err == nil {
+		perm = fi.Mode().Perm()
+	}
+	return writeFileAtomic(path, perm, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
 }

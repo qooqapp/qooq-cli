@@ -467,9 +467,9 @@ func serviceStatusCmd() *cobra.Command {
 				if _, err := os.Stat(path); err == nil {
 					// Installed and answering are different questions, and
 					// only the second one means anything to the operator.
-					if healthy(d) {
+					if daemonHealthyFn(d) {
 						state = "installed, healthy"
-					} else if listening(d.port) {
+					} else if daemonListeningFn(d.port) {
 						state = "installed, port held but not answering"
 					} else {
 						state = "installed, not running"

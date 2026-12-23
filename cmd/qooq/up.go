@@ -713,6 +713,10 @@ children of qooqd. Starting qooqd again reconciles with whatever it finds.`,
 	}
 }
 
+// stopPolls is how many half-second checks stopDaemon makes for the port to
+// close; a var so a test need not wait ten seconds.
+var stopPolls = 20
+
 // stopDaemon signals a daemon and confirms it actually stopped.
 //
 // The pid comes from the pidfile, but a pid alone is not trusted: pids are
@@ -720,7 +724,7 @@ children of qooqd. Starting qooqd again reconciles with whatever it finds.`,
 // is what confirms a qooq daemon is really there before signalling, and what
 // confirms it is really gone afterwards.
 func stopDaemon(home string, d daemon) error {
-	if !listening(d.port) {
+	if !daemonListeningFn(d.port) {
 		fmt.Printf("not running      %-14s :%d\n", d.name, d.port)
 		_ = os.Remove(pidFile(home, d))
 		return nil
@@ -743,8 +747,8 @@ func stopDaemon(home string, d daemon) error {
 		return fmt.Errorf("%s: signalling %d: %w", d.name, pid, err)
 	}
 
-	for i := 0; i < 20; i++ {
-		if !listening(d.port) {
+	for i := 0; i < stopPolls; i++ {
+		if !daemonListeningFn(d.port) {
 			fmt.Printf("stopped          %-14s :%d\n", d.name, d.port)
 			_ = os.Remove(pidFile(home, d))
 			return nil

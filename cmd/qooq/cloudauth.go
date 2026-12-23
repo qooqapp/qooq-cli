@@ -134,11 +134,6 @@ var errNoAccount = errors.New("an API token is given but no account is named: se
 // process (an MCP session, a deploy that resolves twice) asks once.
 var accountCache sync.Map
 
-// resolveCloud is resolveCloudCtx without a cancellable context.
-func resolveCloud(flagAddr, flagAccount string) (cloudCreds, error) {
-	return resolveCloudCtx(context.Background(), flagAddr, flagAccount)
-}
-
 // resolveCloudCtx picks the credentials for qooq Cloud: QOOQ_CONTROL_TOKEN when
 // set, else the login stored for the address. The account is flagAccount,
 // else QOOQ_ACCOUNT with the env token, else the one the server names for the
@@ -204,7 +199,8 @@ func resolveCloudCtx(ctx context.Context, flagAddr, flagAccount string) (cloudCr
 }
 
 // String never shows the token, so a cloudCreds printed by mistake (%v, a
-// log line) does not leak it.
+// log line) does not leak it. Looks unused; it is the guard, and
+// TestCloudCredsNeverPrintTheToken fails if it goes.
 func (c cloudCreds) String() string {
 	from := "stored login"
 	switch {

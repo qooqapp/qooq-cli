@@ -78,6 +78,10 @@ What is uploaded:
   - then .qooqignore (gitignore syntax) removes more
   - .env* files are never uploaded: put secrets in the namespace's secret store
     and reference them from qooq.yaml as ${secret.NAME}
+  - outside a git repository, files that look like credentials are left out too
+    (*.pem, *.key, *.p12, *.pfx, id_rsa*, id_ed25519*, id_ecdsa*, .npmrc, .pypirc,
+    .netrc, kubeconfig, Google service-account key JSON); in a git repository
+    they are uploaded unless ignored, with a warning
 
 The service name is qooq.yaml's "app", else the directory name (or --name).
 Deploying content that is identical to what is already running does nothing;
@@ -139,8 +143,16 @@ func runDeploy(cmd *cobra.Command, o *projectOpts, dir, flagName, ns string, for
 		fmt.Fprintf(errw, "not uploading %d env file(s): %s — secrets do not belong in an upload; set them in the namespace's secret store and reference ${secret.NAME} in qooq.yaml\n",
 			len(set.EnvSkipped), strings.Join(set.EnvSkipped, ", "))
 	}
+	if len(set.SecretSkipped) > 0 {
+		fmt.Fprintf(errw, "not uploading %d secret file(s): %s — keys and credentials do not belong in an upload; to send one anyway, put the directory in a git repository where it is not ignored\n",
+			len(set.SecretSkipped), strings.Join(set.SecretSkipped, ", "))
+	}
+	if len(set.SecretWarned) > 0 {
+		fmt.Fprintf(errw, "warning: uploading %d file(s) that look like secrets: %s — add them to .gitignore or .qooqignore to leave them out\n",
+			len(set.SecretWarned), strings.Join(set.SecretWarned, ", "))
+	}
 	if len(set.Files) == 0 {
-		return errors.New("nothing to upload: the directory has no files once .gitignore, .qooqignore and the .env rule are applied")
+		return errors.New("nothing to upload: the directory has no files once .gitignore, .qooqignore and the secret-file rules are applied")
 	}
 	if err := checkBeforePacking(dir, set.Files); err != nil {
 		return err

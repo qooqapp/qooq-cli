@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"os"
+	"io"
 
 	"github.com/spf13/cobra"
 )
@@ -37,22 +37,22 @@ func systemCmd() *cobra.Command {
 	})
 
 	cmd.AddCommand(&cobra.Command{
-		Use:   "backup <output-file>",
+		Use:   "backup <output-file|->",
 		Short: "Write a consistent snapshot of the daemon datastore to a file",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// 0600: the snapshot may contain sensitive data; don't leave it world-readable.
-			f, err := os.OpenFile(args[0], os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			// Written beside the target and renamed into place: a failed backup
+			// leaves no partial file and does not clobber an earlier one.
+			stream, err := writeBackupOutput(args[0], cmd.OutOrStdout(), func(w io.Writer) error {
+				return newClient().Backup(cmd.Context(), w)
+			})
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			if err := newClient().Backup(cmd.Context(), f); err != nil {
-				// Don't leave a misleading partial/empty file behind.
-				os.Remove(args[0])
-				return err
+			if !stream {
+				fmt.Fprintf(cmd.OutOrStdout(), "backup written to %s\n", args[0])
 			}
-			fmt.Printf("backup written to %s\n", args[0])
 			return nil
 		},
 	})

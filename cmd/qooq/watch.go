@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -209,6 +210,25 @@ func atFileValue(v string) (string, error) {
 		return strings.TrimSpace(string(data)), nil
 	}
 	return v, nil
+}
+
+// secretFlagValue is atFileValue plus "-": the value is read from stdin
+// (trimmed), so a pipe can feed a secret without a file on disk.
+func secretFlagValue(stdin io.Reader, v string) (string, error) {
+	if v == "-" {
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return "", err
+		}
+		// Empty means stdin was already read (two flags given "-") or nothing
+		// was piped; sending an empty credential would fail far from here.
+		s := strings.TrimSpace(string(data))
+		if s == "" {
+			return "", errors.New("nothing on stdin (only one flag can read from -)")
+		}
+		return s, nil
+	}
+	return atFileValue(v)
 }
 
 func watchLsCmd() *cobra.Command {
@@ -738,21 +758,22 @@ func watchDeployCmd() *cobra.Command {
 
 func watchBackupCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "backup <output-file>",
+		Use:   "backup <output-file|->",
 		Short: "Write a consistent snapshot of the watcher database to a file (contains credentials)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// 0600: the snapshot contains credentials; don't leave it world-readable.
-			f, err := os.OpenFile(args[0], os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			// It is written beside the target and renamed into place, so a failed
+			// backup leaves neither a partial file nor a clobbered earlier one.
+			stream, err := writeBackupOutput(args[0], cmd.OutOrStdout(), func(w io.Writer) error {
+				return newWatcherClient().Backup(cmd.Context(), w)
+			})
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			if err := newWatcherClient().Backup(cmd.Context(), f); err != nil {
-				os.Remove(args[0]) // don't leave a misleading partial file
-				return err
+			if !stream {
+				fmt.Fprintf(cmd.OutOrStdout(), "watcher backup written to %s\n", args[0])
 			}
-			fmt.Printf("watcher backup written to %s\n", args[0])
 			return nil
 		},
 	}

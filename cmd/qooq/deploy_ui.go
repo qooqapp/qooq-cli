@@ -132,7 +132,6 @@ func (u *deployUI) paint(code, s string) string {
 
 func (u *deployUI) dim(s string) string  { return u.paint(ansiDim, s) }
 func (u *deployUI) bold(s string) string { return u.paint(ansiBold, s) }
-func (u *deployUI) red(s string) string  { return u.paint(ansiRed, s) }
 
 // indent is the left margin of the detailed report.
 func (u *deployUI) indent() string {

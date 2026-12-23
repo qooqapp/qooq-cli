@@ -85,8 +85,16 @@ func runLocalDeploy(cmd *cobra.Command, dir, flagName, ns string, force, noWait 
 		ui.envSkipped(fmt.Sprintf("not uploading %d env file(s): %s — store them with `qooq secret import` and reference ${secret.NAME} in qooq.yaml (or declare inputs: and use `qooq watch set-input %s`)",
 			len(set.EnvSkipped), strings.Join(set.EnvSkipped, ", "), tn))
 	}
+	if len(set.SecretSkipped) > 0 {
+		ui.envSkipped(fmt.Sprintf("not uploading %d secret file(s): %s — keys and credentials do not belong in an upload; to send one anyway, put the directory in a git repository where it is not ignored",
+			len(set.SecretSkipped), strings.Join(set.SecretSkipped, ", ")))
+	}
+	if len(set.SecretWarned) > 0 {
+		ui.envSkipped(fmt.Sprintf("warning: uploading %d file(s) that look like secrets: %s — add them to .gitignore or .qooqignore to leave them out",
+			len(set.SecretWarned), strings.Join(set.SecretWarned, ", ")))
+	}
 	if len(set.Files) == 0 {
-		return errors.New("nothing to upload: the directory has no files once .gitignore, .qooqignore and the .env rule are applied")
+		return errors.New("nothing to upload: the directory has no files once .gitignore, .qooqignore and the secret-file rules are applied")
 	}
 	if err := checkBeforePacking(dir, set.Files); err != nil {
 		return err
@@ -293,12 +301,6 @@ func finishLocal(cmd *cobra.Command, wc *watcherclient.Client, t *watcherclient.
 // for the person deploying (the low-disk warning). The build log keeps only
 // its tail for display, so these lines are picked out and shown on their own.
 const buildWarningPrefix = "qooq: warning: "
-
-func printBuildWarnings(w io.Writer, buildLog string) {
-	for _, l := range buildWarnings(buildLog) {
-		fmt.Fprintln(w, "warning: "+l)
-	}
-}
 
 func (u *deployUI) buildWarnings(buildLog string) {
 	for _, l := range buildWarnings(buildLog) {

@@ -164,16 +164,13 @@ func TestStatusWarnsOnLowDisk(t *testing.T) {
 
 // The warning qooqd puts at the top of a build's output reaches the person
 // running `qooq deploy`; the project's own output below it does not.
-func TestPrintBuildWarningsTakesOnlyTheLeadingLines(t *testing.T) {
-	var out bytes.Buffer
-	printBuildWarnings(&out, "qooq: warning: low disk space: 1.0 GiB free on /x\nStep 1/2 : FROM alpine\nqooq: warning: from the project\n")
-	if got := out.String(); got != "warning: low disk space: 1.0 GiB free on /x\n" {
+func TestBuildWarningsTakesOnlyTheLeadingLines(t *testing.T) {
+	got := buildWarnings("qooq: warning: low disk space: 1.0 GiB free on /x\nStep 1/2 : FROM alpine\nqooq: warning: from the project\n")
+	if len(got) != 1 || got[0] != "low disk space: 1.0 GiB free on /x" {
 		t.Errorf("got %q", got)
 	}
-	out.Reset()
-	printBuildWarnings(&out, "Step 1/2 : FROM alpine\n")
-	if out.Len() != 0 {
-		t.Errorf("got %q", out.String())
+	if got := buildWarnings("Step 1/2 : FROM alpine\n"); len(got) != 0 {
+		t.Errorf("got %q", got)
 	}
 }
 

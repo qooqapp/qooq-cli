@@ -20,7 +20,7 @@ that line downloaded something else.
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"   # the installer prints this line if needed
-qooq --version                         # -> qooq version 0.7.0
+qooq --version                         # prints the installed release
 ```
 
 `dev` or an empty version means the binary was not built by a release: check
@@ -151,6 +151,75 @@ to a separate daemon.
 | `--health-delay` | delay before the first probe, in seconds (default 5) |
 
 Exactly one of `--image` / `--tar` / `--build` must be set.
+
+### `qooq deploy [dir]` — deploy a directory, no git needed
+
+Packages `dir` (default: the current directory), uploads it, builds and runs
+it, and prints the URL. The service is created on the first deploy and updated
+by every later one; identical content is a no-op unless `--force`.
+
+```bash
+qooq deploy                 # to qooq on this machine (start it with `qooq up`)
+qooq deploy ./site --cloud  # to qooq Cloud, after `qooq auth login`
+```
+
+What is uploaded: in a git repository, the files `.gitignore` lets through;
+otherwise everything except `.git`, `node_modules`, `.venv`, `__pycache__` and
+`.DS_Store`; then `.qooqignore` (gitignore syntax) removes more. Secrets stay
+out: `.env*` files are never sent, and outside a git repository so are
+`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`,
+`.npmrc`, `.pypirc`, `.netrc`, `kubeconfig` / `*.kubeconfig` and Google
+service-account key JSON. The command prints what it left out. In a git
+repository a non-ignored file matching those patterns is sent, with a warning.
+Put secrets in the secret store and reference them as `${secret.NAME}` in
+`qooq.yaml`.
+
+| Flag | Description |
+|---|---|
+| `--cloud` | deploy to qooq Cloud instead of this machine |
+| `--name` | service name (default: `qooq.yaml`'s `app`, else the directory name) |
+| `-n`, `--namespace` | namespace (default `default`) |
+| `--force` | build even when the content is identical to what is deployed |
+| `--no-wait` | return after the upload instead of waiting for the build |
+| `--timeout` | how long to wait for the build (default 15m) |
+| `-o`, `--output` | `table` or `json` |
+| `-v`, `--verbose` | on a terminal, show every step |
+| `--watcher-addr` | qooq-watcher URL for a local deploy |
+| `--addr`, `--account`, `--token-file` | with `--cloud`: server, account slug, API token file (see below) |
+
+### qooq Cloud: `qooq auth` and `qooq project`
+
+| Command | Flags | Description |
+|---|---|---|
+| `auth login` | `--control-addr`, `--account`, `--with-token` | sign in through the browser; `--with-token` reads a token from stdin (for a machine with no browser; needs `--account`) |
+| `auth status` | `--control-addr`, `--token-file`, `--account` | show who this machine is signed in as |
+| `auth logout` | `--control-addr` | forget the stored token |
+
+Credentials are stored in `~/.qooq/auth.json` (mode 0600). An agent or CI job
+need not sign in: set `QOOQ_CONTROL_TOKEN` (and `QOOQ_ACCOUNT`), or pass
+`--token-file <path>` (`-` reads the token from stdin; the file must be mode
+600). `--token-file` wins over `QOOQ_CONTROL_TOKEN`.
+
+`qooq project` manages services on qooq Cloud. Flags on every subcommand:
+`--addr`, `--account`, `--token-file`, `-o/--output table|json`.
+
+| Command | Flags | Description |
+|---|---|---|
+| `project ls` | `-n/--namespace` | list services |
+| `project create <name>` | `--repo` or `--image`, `--branch`, `--auth-token`, `--port`, `--registry-auth`, `-n`, `--wait`, `--timeout` | connect a repository or image and deploy it; `--auth-token` and `--registry-auth` accept `@file` or `-` (stdin) to keep secrets off the command line |
+| `project get <name>` | `-n` | show one service in full |
+| `project deploy <name>` | `-n`, `--image`, `--wait`, `--timeout` | rebuild and redeploy, or deploy a given image |
+| `project logs <name>` | `-n`, `--build`, `-f/--follow`, `--tail` | what the app writes, or the last build's output |
+| `project rollback <name>` | `-n` | put the previous version back (run again to go forward) |
+| `project input <name> [KEY=VALUE ...]` | `-n` | show or supply the values `qooq.yaml`'s `inputs:` asks for |
+| `project rm <name>` | `-n`, `--yes` | delete a service and stop what it runs |
+| `project stop\|start\|pause\|resume <name>` | `-n` | stop or start the running service; pause or resume deploying new pushes |
+
+```bash
+qooq auth login
+qooq project create web --repo https://github.com/acme/web --auth-token @./token.txt --wait
+printf '%s' "$REGISTRY_CREDS" | qooq project create api --image registry.example/api:1 --registry-auth -
+```
 
 ### `qooq group` (alias `grp`) — manage groups
 

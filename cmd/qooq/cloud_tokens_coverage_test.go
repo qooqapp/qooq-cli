@@ -266,7 +266,7 @@ func TestAccountAutoFillFromTheTokenEndpoint(t *testing.T) {
 			resetTokenGlobals(t)
 			rec, srv := newRecSrv(t)
 			rec.tokenCode, rec.tokenBody = c.code, c.body
-			creds, err := resolveCloud(srv.URL, "")
+			creds, err := resolveCloudCtx(context.Background(), srv.URL, "")
 			switch {
 			case c.wantAcct != "":
 				if err != nil || creds.account != c.wantAcct {
@@ -300,7 +300,7 @@ func TestAccountAutoFillFromTheTokenEndpoint(t *testing.T) {
 		_, srv := newRecSrv(t)
 		url := srv.URL
 		srv.Close()
-		_, err := resolveCloud(url, "")
+		_, err := resolveCloudCtx(context.Background(), url, "")
 		if err == nil || errorsIsNoAccount(err) || strings.Contains(err.Error(), "fake-tok-0123456789") {
 			t.Fatalf("err = %v", err)
 		}
@@ -309,11 +309,11 @@ func TestAccountAutoFillFromTheTokenEndpoint(t *testing.T) {
 	t.Run("explicit account skips the call", func(t *testing.T) {
 		resetTokenGlobals(t)
 		rec, srv := newRecSrv(t)
-		if c, err := resolveCloud(srv.URL, "flagacct"); err != nil || c.account != "flagacct" {
+		if c, err := resolveCloudCtx(context.Background(), srv.URL, "flagacct"); err != nil || c.account != "flagacct" {
 			t.Fatalf("%v %v", c, err)
 		}
 		t.Setenv(envAccount, "envacct")
-		if c, err := resolveCloud(srv.URL, ""); err != nil || c.account != "envacct" {
+		if c, err := resolveCloudCtx(context.Background(), srv.URL, ""); err != nil || c.account != "envacct" {
 			t.Fatalf("%v %v", c, err)
 		}
 		if rec.hits() != 0 {
@@ -325,7 +325,7 @@ func TestAccountAutoFillFromTheTokenEndpoint(t *testing.T) {
 		resetTokenGlobals(t)
 		rec, srv := newRecSrv(t)
 		for i := 0; i < 3; i++ {
-			if c, err := resolveCloud(srv.URL, ""); err != nil || c.account != "auto" {
+			if c, err := resolveCloudCtx(context.Background(), srv.URL, ""); err != nil || c.account != "auto" {
 				t.Fatalf("%v %v", c, err)
 			}
 		}
@@ -339,8 +339,8 @@ func TestAccountAutoFillFromTheTokenEndpoint(t *testing.T) {
 		rec, srv := newRecSrv(t)
 		rec.tokenBody = `{}`
 		rec.tokenCode = 200
-		_, _ = resolveCloud(srv.URL, "")
-		_, _ = resolveCloud(srv.URL, "")
+		_, _ = resolveCloudCtx(context.Background(), srv.URL, "")
+		_, _ = resolveCloudCtx(context.Background(), srv.URL, "")
 		if rec.hits() != 2 {
 			t.Errorf("hits = %d, want 2 (nothing to remember)", rec.hits())
 		}
@@ -440,7 +440,7 @@ func TestTokenNeverAppearsInAnyFailure(t *testing.T) {
 				o, e, err := runCobra(authCmd(), status...)
 				check(t, "auth status", o, e, err)
 				t.Setenv(envAccount, "")
-				_, err = resolveCloud(srv.URL, "")
+				_, err = resolveCloudCtx(context.Background(), srv.URL, "")
 				check(t, "resolve", "", "", err)
 				// MCP
 				t.Setenv("QOOQ_CONTROL_ADDR", srv.URL)
